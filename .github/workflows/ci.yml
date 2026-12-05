@@ -48,9 +48,9 @@ jobs:
       - name: Convert repository name to lowercase
         id: set-variables
         run: |
-          echo "image=${{ env.REGISTRY }}/${IMAGE_NAME,,}" >>${GITHUB_OUTPUT}
+          echo "image=${{ env.REGISTRY }}/${IMAGE_NAME,,}" >>"${GITHUB_OUTPUT}"
           # Only enable push on push events (already covered above, but this is a safeguard)
-          echo "push=${{ github.event_name != 'pull_request' }}" >>${GITHUB_OUTPUT}
+          echo "push=${{ github.event_name != 'pull_request' }}" >>"${GITHUB_OUTPUT}"
 
       # Extract metadata (tags, labels) for Docker
       # https://github.com/docker/metadata-action
@@ -129,7 +129,7 @@ jobs:
         env:
           PLATFORM_STRING: ${{ matrix.platform }}
         run: |
-          echo "value=${PLATFORM_STRING//\//_}" >> $GITHUB_OUTPUT
+          echo "value=${PLATFORM_STRING//\//_}" >> "$GITHUB_OUTPUT"
         shell: bash
 
       - name: Upload digest
@@ -175,6 +175,7 @@ jobs:
         if: needs.prepare.outputs.push == 'true'
         working-directory: digests
         run: |
+          # shellcheck disable=SC2046 # the tag list and the digests must split into separate arguments
           docker buildx imagetools create $(jq -r '"-t " + (.tags | join(" -t "))' <<< '${{ needs.prepare.outputs.meta-json }}') \
             $(printf '${{ needs.prepare.outputs.image }}@sha256:%s ' *)
 

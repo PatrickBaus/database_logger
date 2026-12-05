@@ -37,7 +37,7 @@ jobs:
 
       - name: Convert repository name to lowercase
         run: |
-          echo "IMAGE_NAME_LC=${IMAGE_NAME,,}" >>${GITHUB_ENV}
+          echo "IMAGE_NAME_LC=${IMAGE_NAME,,}" >>"${GITHUB_ENV}"
 
       # This workflow always runs in the context of the default branch, so by
       # default every SARIF upload is attributed to it, including the results
