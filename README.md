@@ -34,10 +34,10 @@ services:
     depends_on:
       - db-timescale-sensors
     environment:
-      DATABASE_HOST=db-timescale-sensors
-      DATABASE_USER=kraken
-      DATABASE_PASSWORD=kraken
-      MQTT_HOST=my-mqtt-broker
+      DATABASE_HOST: db-timescale-sensors
+      DATABASE_USER: kraken
+      DATABASE_PASSWORD: kraken
+      MQTT_HOST: my-mqtt-broker
 ```
 
 # How to extend this image
@@ -77,10 +77,10 @@ services:
     depends_on:
       - db-timescale-sensors
     environment:
-      DATABASE_HOST=db-timescale-sensors
-      DATABASE_USER_FILE=/run/secrets/database_logger_user
-      DATABASE_PASSWORD_FILE=/run/secrets/database_logger_password
-      MQTT_HOST=my-mqtt-broker
+      DATABASE_HOST: db-timescale-sensors
+      DATABASE_USER_FILE: /run/secrets/database_logger_user
+      DATABASE_PASSWORD_FILE: /run/secrets/database_logger_password
+      MQTT_HOST: my-mqtt-broker
     secrets:
       - database_logger_user
       - database_logger_password
