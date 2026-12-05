@@ -18,9 +18,9 @@ Example `docker-compose.yml` for the `Kraken logger`:
 
 ```yaml
 services:
-  db_timescale_sensors:
+  db-timescale-sensors:
     image: timescale/timescaledb
-    container_name: db_timescale_sensors
+    container_name: db-timescale-sensors
     restart: always
     environment:
       POSTGRES_PASSWORD: example
@@ -32,12 +32,12 @@ services:
     container_name: database_logger
     restart: always
     depends_on:
-      - db_timescale_sensors
+      - db-timescale-sensors
     environment:
-      DATABASE_HOST=db_timescale_sensors
-      DATABASE_USER=kraken
-      DATABASE_PASSWORD=kraken
-      MQTT_HOST=my-mqtt-broker
+      DATABASE_HOST: db-timescale-sensors
+      DATABASE_USER: kraken
+      DATABASE_PASSWORD: kraken
+      MQTT_HOST: my-mqtt-broker
 ```
 
 # How to extend this image
@@ -52,8 +52,8 @@ the corresponding variable that ends with `_FILE`.
 
 ### `DATABASE_HOST`
 This variable defines the hostname of the [PostgreSQL](https://www.postgresql.org/) database. It is a mandatory parameter. The syntax is either
- - `hostname` (e.g. `db_timescale_sensors`)
- - `hostname:port` (e.g. `db_timescale_sensors:5432`)
+ - `hostname` (e.g. `db-timescale-sensors`)
+ - `hostname:port` (e.g. `db-timescale-sensors:5432`)
 
 If no port is specified, the default port `5432` is used.
 
@@ -75,12 +75,12 @@ services:
     container_name: database_logger
     restart: always
     depends_on:
-      - db_timescale_sensors
+      - db-timescale-sensors
     environment:
-      DATABASE_HOST=db_timescale_sensors
-      DATABASE_USER_FILE=/run/secrets/database_logger_user
-      DATABASE_PASSWORD_FILE=/run/secrets/database_logger_password
-      MQTT_HOST=my-mqtt-broker
+      DATABASE_HOST: db-timescale-sensors
+      DATABASE_USER_FILE: /run/secrets/database_logger_user
+      DATABASE_PASSWORD_FILE: /run/secrets/database_logger_password
+      MQTT_HOST: my-mqtt-broker
     secrets:
       - database_logger_user
       - database_logger_password
@@ -144,7 +144,7 @@ services:
     container_name: database_logger
     restart: always
     depends_on:
-      - db_timescale_sensors
+      - db-timescale-sensors
     logging:
       driver: "json-file"
       options:
