@@ -1,9 +1,9 @@
-[![GitHub release](https://img.shields.io/github/release/PatrickBaus/database_logger.svg)](../../releases/latest)
-[![CI workflow](https://img.shields.io/github/actions/workflow/status/PatrickBaus/database_logger/ci.yml?branch=master&label=ci&logo=github)](../../actions?workflow=ci)
-[![pylint](https://github.com/PatrickBaus/database_logger/actions/workflows/pylint.yml/badge.svg)](../../actions?workflow=pylint)
+[![GitHub release](https://img.shields.io/github/release/PatrickBaus/database_logger.svg)](https://github.com/PatrickBaus/database_logger/releases/latest)
+[![CI](https://github.com/PatrickBaus/database_logger/actions/workflows/ci.yml/badge.svg)](https://github.com/PatrickBaus/database_logger/actions/workflows/ci.yml)
+[![pylint](https://github.com/PatrickBaus/database_logger/actions/workflows/pylint.yml/badge.svg)](https://github.com/PatrickBaus/database_logger/actions/workflows/pylint.yml)
 [![code style](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 [![License: GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue.svg)](LICENSE)
-[![Docker](https://img.shields.io/badge/docker-%230db7ed.svg?style=flat&logo=docker&logoColor=white)](../../pkgs/container/database_logger)
+[![Docker](https://img.shields.io/badge/docker-%230db7ed.svg?style=flat&logo=docker&logoColor=white)](https://github.com/PatrickBaus/database_logger/pkgs/container/database_logger)
 # LabKraken Database Logger
 This is a simple Python asyncio database logger for the [LabKraken](https://github.com/PatrickBaus/sensorDaemon) data
 acquisition daemon. It can connect to an [MQTT](https://en.wikipedia.org/wiki/MQTT) broker and stream the data into a
@@ -157,7 +157,7 @@ size. The three files will be rotated when full.
 
 ## Versioning
 I use [SemVer](http://semver.org/) for versioning. For the versions available, see the
-[tags on this repository](/../../tags).
+[tags on this repository](https://github.com/PatrickBaus/database_logger/tags).
 
 ## Documentation
 I use the [Numpydoc](https://numpydoc.readthedocs.io/en/latest/format.html) style for documentation.
