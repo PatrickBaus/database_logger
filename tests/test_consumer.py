@@ -488,6 +488,53 @@ def test_consumer_reports_lost_connection(error, message, monkeypatch, caplog):
     assert caplog.records[0].exc_info is None
 
 
+@pytest.mark.parametrize("state", [11, 12])  # The first query on a connection is prepared (11), later ones are not
+def test_consumer_reports_connection_closed_by_database_before_writing(state, monkeypatch, caplog):
+    """
+    Test that a connection, that the database closes while it is idle, is reported as lost, if the next event is written
+    before the socket is closed. The database sends an error first, e.g. when the connection is terminated by an
+    administrator, which asyncpg does not expect, so it rejects the query with an `InternalClientError`, that only
+    tells the state of its protocol. The events are written again using the next connection.
+    """
+    error = asyncpg.exceptions.InternalClientError(
+        f"cannot switch to state {state}; another operation (2) is in progress"
+    )
+    broken_conn = FakeConnection(error=error)
+    conn = FakeConnection()
+    database = FakeDatabase(broken_conn, conn)
+
+    run_consumer(monkeypatch, database, [create_event(i) for i in range(3)])
+
+    assert broken_conn.closed
+    assert conn.batches == [[create_row(i) for i in range(3)]]
+    assert get_log(caplog) == [(logging.ERROR, "Connection to database host (database:5433) lost. Reconnecting.")]
+    assert caplog.records[0].exc_info is None
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        'cannot switch to state 12; protocol is in the "failed" state',
+        "cannot switch to state 12; another operation (16) is in progress",
+        "unknown error in protocol implementation",
+    ],
+)
+def test_consumer_reports_other_internal_errors_of_asyncpg(message, monkeypatch, caplog):
+    """
+    Test that other internal errors of asyncpg are not reported as a lost connection, but with their message. The events
+    are written again using the next connection.
+    """
+    broken_conn = FakeConnection(error=asyncpg.exceptions.InternalClientError(message))
+    conn = FakeConnection()
+    database = FakeDatabase(broken_conn, conn)
+
+    run_consumer(monkeypatch, database, [create_event(i) for i in range(3)])
+
+    assert broken_conn.closed
+    assert conn.batches == [[create_row(i) for i in range(3)]]
+    assert get_log(caplog) == [(logging.ERROR, f"Database connection (database:5433) error: {message}. Retrying.")]
+
+
 class LostReplyConnection(FakeConnection):
     """
     A connection, that is lost after the database has stored the rows, but before its reply arrives.
