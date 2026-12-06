@@ -216,28 +216,82 @@ def test_shutdown_without_tasks(caplog):
     assert [record.levelno for record in caplog.records] == [logging.WARNING] * 3
 
 
-def test_shutdown_logs_errors_of_tasks(caplog):
+def test_shutdown_waits_for_all_tasks(caplog):
     """
-    Test that an error raised by a task, while it is cancelled, is logged and does not stop the shutdown.
+    Test that `shutdown()` does not return, before every task is done. One task is done as soon as it is cancelled, the
+    other one needs a few iterations of the event loop to clean up, like a consumer, that closes its connection.
     """
+    cleaned_up = []
 
-    async def failing_cleanup() -> None:
+    async def slow_cleanup() -> None:
         try:
             await asyncio.Event().wait()
         finally:
-            raise RuntimeError("cleanup failed")
+            for _ in range(5):
+                await asyncio.sleep(0)
+            cleaned_up.append(True)
 
-    async def scenario() -> None:
-        task = asyncio.create_task(failing_cleanup())
-        await asyncio.sleep(0)  # Start the task
+    async def scenario() -> list[bool]:
+        tasks = [asyncio.create_task(asyncio.Event().wait()), asyncio.create_task(slow_cleanup())]
+        await asyncio.sleep(0)  # Start the tasks
         await DatabaseLogger().shutdown()
-        assert task.done()
+        return [task.done() for task in tasks]
 
-    asyncio.run(scenario())
+    assert asyncio.run(scenario()) == [True, True]
+    assert cleaned_up == [True]
+    assert [record.levelno for record in caplog.records] == [logging.WARNING] * 3
 
-    assert [record.getMessage() for record in caplog.records][3:] == ["Error while reaping tasks during shutdown"]
-    assert caplog.records[3].levelno == logging.ERROR
-    assert isinstance(caplog.records[3].exc_info[1], RuntimeError)
+
+def test_shutdown_logs_errors_of_tasks(caplog):
+    """
+    Test that every error raised by a task, while it is cancelled, is logged and does not stop the shutdown. The tasks
+    fail after the task, that is cancelled without an error, is done.
+    """
+
+    async def failing_cleanup(error: Exception) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            raise error
+
+    async def scenario() -> list[bool]:
+        tasks = [
+            asyncio.create_task(asyncio.Event().wait()),
+            asyncio.create_task(failing_cleanup(RuntimeError("cleanup failed"))),
+            asyncio.create_task(failing_cleanup(OSError("connection lost"))),
+        ]
+        await asyncio.sleep(0)  # Start the tasks
+        await DatabaseLogger().shutdown()
+        return [task.done() for task in tasks]
+
+    assert asyncio.run(scenario()) == [True, True, True]
+
+    errors = caplog.records[3:]
+    assert [record.getMessage() for record in errors] == ["Error while reaping tasks during shutdown"] * 2
+    assert [record.levelno for record in errors] == [logging.ERROR] * 2
+    # The order of the errors is not defined, because asyncio.all_tasks() returns a set
+    assert sorted(repr(record.exc_info[1]) for record in errors) == [
+        "OSError('connection lost')",
+        "RuntimeError('cleanup failed')",
+    ]
+
+
+def test_shutdown_can_be_cancelled():
+    """
+    Test that `shutdown()` does not swallow its own cancellation, e.g. if a second signal starts another shutdown, which
+    then waits for the tasks instead.
+    """
+    loop = asyncio.new_event_loop()
+    try:
+        worker = loop.create_task(asyncio.Event().wait())
+        shutdown = loop.create_task(DatabaseLogger().shutdown())
+        loop.call_soon(shutdown.cancel)  # Runs, when the shutdown is waiting for the worker
+        with pytest.raises(asyncio.CancelledError):
+            loop.run_until_complete(shutdown)
+        assert worker.cancelled()
+    finally:
+        loop.close()
 
 
 @pytest.mark.parametrize(
