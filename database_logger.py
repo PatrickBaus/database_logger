@@ -28,7 +28,6 @@ import asyncio
 import itertools
 import json
 import logging
-import re  # Used to parse exceptions
 import signal
 import warnings
 from contextlib import asynccontextmanager
@@ -276,24 +275,15 @@ class DatabaseLogger:
                         "PAHO MQTT code error: %s. Reconnecting.",
                         reason_code,
                     )
-            except ConnectionRefusedError:
-                self.__logger.warning(
-                    "Connection refused by MQTT server (%s:%i). Retrying.",
-                    hostname,
-                    port,
-                )
             except aiomqtt.MqttError as exc:
-                error = re.search(r"\[Errno (\d+)]", str(exc))
-                if error is not None:
-                    error_code = int(error.group(1))
-                    if error_code == 111:
-                        self.__logger.warning(
-                            "Connection refused by MQTT server (%s:%i). Retrying.",
-                            hostname,
-                            port,
-                        )
-                    else:
-                        self.__logger.exception("Connection error. Retrying.")
+                # aiomqtt converts the OSError raised when opening the socket to an MqttError (raise ... from None),
+                # which only has the message of the OSError. The OSError itself is still available as its context.
+                if isinstance(exc.__context__, ConnectionRefusedError):
+                    self.__logger.warning(
+                        "Connection refused by MQTT server (%s:%i). Retrying.",
+                        hostname,
+                        port,
+                    )
                 elif str(exc) == "Operation timed out":
                     # Raised by aiomqtt if the broker does not answer in time, e.g. when connecting or subscribing
                     self.__logger.warning(

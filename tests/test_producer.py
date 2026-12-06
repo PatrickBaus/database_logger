@@ -4,6 +4,7 @@ Tests for the MQTT producer, that reads the events from the MQTT broker.
 
 import asyncio
 import logging
+import socket
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -93,6 +94,19 @@ class FakeBroker:  # pylint: disable=too-few-public-methods
         client = FakeClient(self, self.__sessions.pop(0) if self.__sessions else None, **kwargs)
         self.clients.append(client)
         return client
+
+
+def socket_error(error: OSError) -> aiomqtt.MqttError:
+    """
+    Create the exception, that `aiomqtt.Client` raises, if the socket cannot be opened. aiomqtt replaces the `OSError`
+    with an `MqttError`, that has the message of the `OSError` and the `OSError` as its (suppressed) context.
+    """
+    with pytest.raises(aiomqtt.MqttError) as exc_info:
+        try:
+            raise error
+        except OSError as exc:
+            raise aiomqtt.MqttError(str(exc)) from None
+    return exc_info.value
 
 
 def create_config(hosts: str = "broker", identifier: str | None = None) -> MQTTParams:
@@ -210,9 +224,9 @@ def test_producer_cycles_through_hosts(monkeypatch, caplog, sleep_delays):
     Test that the producer tries the next broker of the cluster, if it cannot connect or the connection is lost.
     """
     broker = FakeBroker(
-        Session(connect_error=ConnectionRefusedError()),
+        Session(connect_error=socket_error(ConnectionRefusedError(111, "Connection refused"))),
         Session(payloads=(VALID_PAYLOAD,), error=aiomqtt.MqttCodeError(7)),
-        Session(connect_error=ConnectionRefusedError()),
+        Session(connect_error=socket_error(ConnectionRefusedError(111, "Connection refused"))),
     )
 
     with caplog.at_level(logging.INFO):
@@ -248,7 +262,7 @@ def test_producer_does_not_log_short_delays(monkeypatch, caplog, sleep_delays):
     """
     Test that a delay of less than half a second is not logged, because it would be shown as a delay of 0 s.
     """
-    broker = FakeBroker(Session(connect_error=ConnectionRefusedError()))
+    broker = FakeBroker(Session(connect_error=socket_error(ConnectionRefusedError(111, "Connection refused"))))
 
     with caplog.at_level(logging.INFO):
         run_producer(monkeypatch, broker, reconnect_interval=0.4)
@@ -269,20 +283,26 @@ def test_producer_does_not_log_short_delays(monkeypatch, caplog, sleep_delays):
         # Raised by aiomqtt if the broker rejects the connection, e.g. 5: Not authorised
         [aiomqtt.exceptions.MqttConnectError(5), logging.ERROR, "PAHO MQTT code error: 5. Reconnecting.", False],
         [aiomqtt.MqttCodeError(None), logging.ERROR, "PAHO MQTT code error: None. Reconnecting.", False],
-        [
-            ConnectionRefusedError(111, "Connection refused"),
-            logging.WARNING,
-            "Connection refused by MQTT server (broker:1883). Retrying.",
-            False,
-        ],
         # aiomqtt wraps the errors of the socket in an MqttError, that only has the message of the error
         [
-            aiomqtt.MqttError("[Errno 111] Connection refused"),
+            socket_error(ConnectionRefusedError(111, "Connection refused")),
             logging.WARNING,
             "Connection refused by MQTT server (broker:1883). Retrying.",
             False,
         ],
-        [aiomqtt.MqttError("[Errno 113] No route to host"), logging.ERROR, "Connection error. Retrying.", True],
+        # The error number depends on the platform, this is macOS
+        [
+            socket_error(ConnectionRefusedError(61, "Connection refused")),
+            logging.WARNING,
+            "Connection refused by MQTT server (broker:1883). Retrying.",
+            False,
+        ],
+        [
+            socket_error(OSError(113, "No route to host")),
+            logging.ERROR,
+            "Connection error. Retrying.",
+            True,
+        ],
         [
             aiomqtt.MqttError("Operation timed out"),
             logging.WARNING,
@@ -312,6 +332,46 @@ def test_producer_reconnects_after_error(stage, error, level, message, has_trace
     assert len(broker.clients) == 3
     assert [(record.levelno, record.getMessage()) for record in caplog.records] == [(level, message)]
     assert (caplog.records[0].exc_info is not None) == has_traceback
+
+
+def test_producer_logs_connection_refused_by_real_client(caplog):
+    """
+    Test the producer with the real `aiomqtt.Client` and a port, that refuses the connection. This makes sure, that the
+    exception raised by the fake client above is the one raised by aiomqtt.
+    """
+
+    class Notifier(logging.Handler):
+        """Tells the test, that the producer has logged a message other than the connection attempt."""
+
+        def __init__(self, event: asyncio.Event):
+            super().__init__(level=logging.WARNING)
+            self.__event = event
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.__event.set()
+
+    async def scenario(port: int) -> None:
+        failed = asyncio.Event()
+        notifier = Notifier(failed)
+        logger = logging.getLogger("database_logger")
+        logger.addHandler(notifier)
+        try:
+            producer = DatabaseLogger().mqtt_producer(
+                create_config(f"127.0.0.1:{port}"), asyncio.Queue(), reconnect_interval=2 * TEST_TIMEOUT
+            )
+            await run_until(producer, failed.wait())
+        finally:
+            logger.removeHandler(notifier)
+
+    # A socket, that is bound, but does not listen, refuses connections and keeps the port from being used by others
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed:
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(scenario(port))
+
+    assert get_log(caplog) == [(logging.WARNING, f"Connection refused by MQTT server (127.0.0.1:{port}). Retrying.")]
+    assert caplog.records[0].exc_info is None
 
 
 def test_producer_reconnects_when_the_stream_of_messages_ends(monkeypatch):
