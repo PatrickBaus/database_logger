@@ -349,8 +349,9 @@ def test_consumer_closes_connection_when_cancelled(monkeypatch):
             "Socket error on the connection to the database (database:5433): [Errno 113] No route to host. Retrying.",
         ],
         [
-            TimeoutError("timed out"),
-            "Socket error on the connection to the database (database:5433): timed out. Retrying.",
+            # asyncpg raises the `TimeoutError` without a message, if the host does not answer within its timeout
+            TimeoutError(),
+            "Connection to database host (database:5433) timed out. Retrying.",
         ],
     ],
 )
@@ -410,11 +411,12 @@ def test_consumer_reports_reset_connection(monkeypatch, caplog):
     assert get_log(caplog) == [(logging.ERROR, "Connection reset by database host (database:5433). Retrying.")]
 
 
-def test_consumer_reports_socket_error_while_writing(monkeypatch, caplog):
+def test_consumer_reports_timeout_while_writing(monkeypatch, caplog):
     """
-    Test that a socket error, that is raised while writing to an established connection, is not reported as an error
-    while connecting. asyncpg reports a lost connection as a `ConnectionDoesNotExistError`, so the only `OSError` it
-    raises from a query is the `TimeoutError` of a query, that ran into its timeout. It does not have a message.
+    Test that a timeout, that is raised while writing to an established connection, is reported as a timeout and not as
+    an error while connecting. asyncpg reports a lost connection as a `ConnectionDoesNotExistError`, so the only
+    `OSError` it raises from a query is the `TimeoutError` of a query, that ran into its timeout. It does not have a
+    message, so there is no reason to report other than the timeout itself.
     """
     broken_conn = FakeConnection(error=TimeoutError())
     conn = FakeConnection()
@@ -429,9 +431,7 @@ def test_consumer_reports_socket_error_while_writing(monkeypatch, caplog):
     assert [level for level, _ in log] == [logging.INFO, logging.INFO, logging.ERROR, logging.INFO, logging.INFO]
     # The error is logged after the connection was reported as established, so it must not blame the connection attempt
     assert log[1] == (logging.INFO, "Successfully connected consumer (worker 0) to database at 'database:5433'.")
-    assert log[2][1].startswith("Socket error on the connection to the database (database:5433): ")
-    assert log[2][1].endswith(" Retrying.")
-    assert "while connecting" not in log[2][1]
+    assert log[2] == (logging.ERROR, "Connection to database host (database:5433) timed out. Retrying.")
 
 
 def test_consumer_delays_reconnect(monkeypatch, caplog, sleep_delays):
