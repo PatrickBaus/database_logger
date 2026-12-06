@@ -410,9 +410,27 @@ class DatabaseLogger:
         dict of int and bool
             The indices of the rows, that were not inserted. The value is `True`, if the sensor is unknown or disabled,
             and `False`, if the row is already in the database.
+
+        Raises
+        ------
+        asyncpg.exceptions.ConnectionDoesNotExistError
+            If the connection is lost while writing or was closed by the database right before.
         """
         # The statement takes one array per column
-        skipped = await conn.fetch(POSTGRES_STMS["insert_data"], *zip(*rows))
+        try:
+            skipped = await conn.fetch(POSTGRES_STMS["insert_data"], *zip(*rows))
+        except asyncpg.exceptions.InternalClientError as exc:
+            if str(exc).endswith("; another operation (2) is in progress"):
+                # Raised by asyncpg, if the database closes an idle connection, e.g. because it is terminated by an
+                # administrator, and the query is started before the socket is closed. The database sends an error
+                # first, which asyncpg does not expect without a query. It drops the error, waits for the database to
+                # recover from it (state 2), rejects the query, because it cannot switch to the state of the query, and
+                # closes the connection. asyncpg does not use an exception of its own, so it can only be told apart by
+                # its message, which does not help the user. Should asyncpg ever change it, the error is raised as is.
+                raise asyncpg.exceptions.ConnectionDoesNotExistError(
+                    "connection was closed by the database before the query was sent"
+                ) from exc
+            raise
         return {record["idx"] - 1: record["is_unknown"] for record in skipped}  # The database starts counting at 1
 
     async def _insert_events(
