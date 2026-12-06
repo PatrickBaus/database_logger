@@ -415,7 +415,9 @@ class DatabaseLogger:
         skipped = await conn.fetch(POSTGRES_STMS["insert_data"], *zip(*rows))
         return {record["idx"] - 1: record["is_unknown"] for record in skipped}  # The database starts counting at 1
 
-    async def _insert_events(self, conn: asyncpg.Connection, events: list[DataEventDict]) -> None:
+    async def _insert_events(
+        self, conn: asyncpg.Connection, events: list[DataEventDict], is_retry: bool = False
+    ) -> None:
         """
         Write a batch of events to the database using a single round trip. Malformed events, duplicates and events of
         unknown or disabled sensors are dropped and logged.
@@ -426,6 +428,10 @@ class DatabaseLogger:
             The database connection
         events: list of DataEventDict
             The events to be inserted into the database
+        is_retry: bool, default=False
+            Set to `True`, if writing these events was tried before and interrupted, e.g. by a lost connection. The
+            database may have stored them without the reply getting through, so events, that are already stored, are
+            not reported as duplicates of the sender.
         """
         valid_events: list[DataEventDict] = []
         rows: list[DatabaseRow] = []
@@ -466,6 +472,12 @@ class DatabaseLogger:
                 self.__logger.debug("Storing event: (%s).", item)
             elif skipped[index]:
                 self.__logger.debug("Data of an unknown or disabled sensor received (%s). Dropping it.", item)
+            elif is_retry:
+                # The database may have stored the event, when the batch was written for the first time. This cannot be
+                # told apart from a duplicate of the sender, but it is the likely reason and it is not worth a warning.
+                self.__logger.debug(
+                    "Data already stored, probably by the write that was interrupted (%s). Dropping it.", item
+                )
             else:
                 self.__logger.warning("Duplicate data received (%s). Dropping it.", item)
 
@@ -527,6 +539,7 @@ class DatabaseLogger:
             The maximum number of events written to the database in a single round trip.
         """
         batch: list[DataEventDict] = []
+        is_retry = False  # True, if writing the batch was interrupted, so the database may already have stored it
         previous_reconnect_attempt = asyncio.get_running_loop().time() - reconnect_interval
         while "not connected":
             # Wait for at least reconnect_interval before connecting again
@@ -571,10 +584,17 @@ class DatabaseLogger:
                             )
                             break
                         # TODO: catch asyncpg.exceptions.InvalidPasswordError
-                        await self._insert_events(conn, batch)
+                        try:
+                            await self._insert_events(conn, batch, is_retry)
+                        except Exception:
+                            # The batch is kept and written again, but there is no telling, whether the database has
+                            # stored it or not, e.g. if the connection was lost before the reply arrived.
+                            is_retry = True
+                            raise
                         for _ in batch:
                             input_queue.task_done()
                         batch.clear()  # Get new events to publish
+                        is_retry = False
             except asyncpg.exceptions.ConnectionDoesNotExistError as exc:
                 # The connection was lost during the handshake or while writing. asyncpg does not raise the error of the
                 # socket, but chains it. If the database sent an error before closing the connection, e.g. because it is
