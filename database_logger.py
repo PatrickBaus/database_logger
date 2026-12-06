@@ -210,12 +210,12 @@ class DatabaseLogger:
             Time in seconds between connection attempts.
         """
         previous_reconnect_attempt = asyncio.get_running_loop().time() - reconnect_interval
-        for hostname, port in itertools.cycle(
-            mqtt_config.hosts
-        ):  # iterate over the list of hostnames until the end of time
+        # Iterate over the list of hostnames until the end of time. The list is never empty, so the loop does not end
+        # and there is no branch to the end of the function, that could be covered.
+        for hostname, port in itertools.cycle(mqtt_config.hosts):  # pragma: no branch
             # Wait for at least reconnect_interval before connecting again
             timeout = self._calculate_timeout(previous_reconnect_attempt, reconnect_interval)
-            if timeout > 0:
+            if round(timeout) > 0:  # Do not print '0 s' as this is confusing, Waiting for less than a second is OK.
                 self.__logger.info("Delaying reconnect by %.0f s.", timeout)
             await asyncio.sleep(timeout)
             previous_reconnect_attempt = asyncio.get_running_loop().time()
