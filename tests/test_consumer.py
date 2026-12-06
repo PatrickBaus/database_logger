@@ -4,6 +4,7 @@ Tests for the database consumer, that writes the events to the database.
 
 import asyncio
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID
@@ -42,10 +43,27 @@ class FakeConnection:
         self.closed = False
         self.__error = error
         self.__lost = lost
+        self.__termination_listeners: list[Callable[["FakeConnection"], None]] = []
+
+    def add_termination_listener(self, callback: Callable[["FakeConnection"], None]) -> None:
+        """Add a listener, that is called, when the connection is closed or lost."""
+        self.__termination_listeners.append(callback)
+
+    def __call_termination_listeners(self) -> None:
+        """Like asyncpg, call the listeners once using the event loop and only after marking the connection closed."""
+        for callback in self.__termination_listeners:
+            asyncio.get_running_loop().call_soon(callback, self)
+        self.__termination_listeners.clear()
+
+    def lose(self) -> None:
+        """Simulate the loss of the connection, e.g. because the database host closed or reset it."""
+        self.__lost = True
+        self.__call_termination_listeners()
 
     async def close(self):
         """Close the connection."""
         self.closed = True
+        self.__call_termination_listeners()
 
     def is_closed(self) -> bool:
         """Returns `True`, if the connection was closed or lost."""
@@ -473,6 +491,154 @@ def test_consumer_reports_connection_lost_while_idle(monkeypatch, caplog):
     assert broken_conn.closed
     assert conn.batches == [[create_row(i) for i in range(3)]]
     assert get_log(caplog) == [(logging.ERROR, "Connection to database host (database:5433) lost. Reconnecting.")]
+
+
+async def wait_for_attempts(database: FakeDatabase, attempts: int) -> None:
+    """Wait until the consumer has tried to connect to the database the given number of times."""
+    while len(database.attempts) < attempts:
+        await asyncio.sleep(0)
+
+
+def test_consumer_notices_connection_lost_while_idle(monkeypatch, caplog):
+    """
+    Test that a connection, that is lost while the consumer is waiting for events, is reported and replaced right away
+    and not only when the next event arrives, which might take hours.
+    """
+    broken_conn = FakeConnection()
+    conn = FakeConnection()
+    database = FakeDatabase(broken_conn, conn)
+    monkeypatch.setattr(asyncpg, "connect", database.connect)
+
+    async def scenario() -> None:
+        queue: asyncio.Queue = asyncio.Queue()
+
+        async def lose_connection():
+            queue.put_nowait(create_event(0))
+            await queue.join()  # The consumer is connected and waits for the next event
+            broken_conn.lose()
+            await wait_for_attempts(database, 2)  # There is no event, that triggers the reconnect
+            assert get_log(caplog) == [
+                (logging.ERROR, "Connection to database host (database:5433) lost. Reconnecting.")
+            ]
+            queue.put_nowait(create_event(1))
+            await queue.join()
+
+        consumer = DatabaseLogger().mqtt_consumer(queue, DATABASE_CONFIG, "worker 0", reconnect_interval=0)
+        await run_until(consumer, lose_connection())
+
+    asyncio.run(scenario())
+
+    assert broken_conn.closed
+    assert broken_conn.batches == [[create_row(0)]]
+    assert conn.batches == [[create_row(1)]]
+    assert get_log(caplog) == [(logging.ERROR, "Connection to database host (database:5433) lost. Reconnecting.")]
+
+
+def test_consumer_keeps_event_arriving_with_connection_loss(monkeypatch, caplog):
+    """
+    Test that an event, which arrives at the very moment the connection is lost while the consumer is idle, is neither
+    lost nor written twice. This is tested with the event arriving just before and just after the connection is lost.
+    """
+    connections = [FakeConnection() for _ in range(3)]
+    database = FakeDatabase(*connections)
+    monkeypatch.setattr(asyncpg, "connect", database.connect)
+
+    async def scenario() -> None:
+        queue: asyncio.Queue = asyncio.Queue()
+
+        async def lose_connection():
+            queue.put_nowait(create_event(0))
+            await queue.join()  # The consumer is connected and waits for the next event
+            queue.put_nowait(create_event(1))
+            connections[0].lose()
+            await queue.join()
+            connections[1].lose()
+            queue.put_nowait(create_event(2))
+            await queue.join()
+
+        consumer = DatabaseLogger().mqtt_consumer(queue, DATABASE_CONFIG, "worker 0", reconnect_interval=0)
+        await run_until(consumer, lose_connection())
+
+    asyncio.run(scenario())
+
+    assert [conn.batches for conn in connections] == [[[create_row(0)]], [[create_row(1)]], [[create_row(2)]]]
+    assert get_log(caplog) == [
+        (logging.ERROR, "Connection to database host (database:5433) lost. Reconnecting."),
+        (logging.ERROR, "Connection to database host (database:5433) lost. Reconnecting."),
+    ]
+
+
+def test_consumer_leaves_events_to_other_consumers_when_connection_is_lost(monkeypatch, caplog):
+    """
+    Test that a consumer, that lost its connection while idle and cannot reconnect, does not take an event from the
+    queue. The event must be written by another consumer sharing the queue.
+    """
+    broken_conn = FakeConnection()
+    conn = FakeConnection()
+    database = FakeDatabase(broken_conn, conn)
+    monkeypatch.setattr(asyncpg, "connect", database.connect)
+
+    async def scenario() -> None:
+        queue: asyncio.Queue = asyncio.Queue()
+        logger = DatabaseLogger()
+
+        async def consumers():
+            async with asyncio.TaskGroup() as task_group:
+                for index in range(2):
+                    # A consumer, that lost its connection, waits for an hour before it reconnects
+                    task_group.create_task(
+                        logger.mqtt_consumer(queue, DATABASE_CONFIG, f"worker {index}", reconnect_interval=3600)
+                    )
+
+        async def lose_connection():
+            await wait_for_attempts(database, 2)
+            await asyncio.sleep(0)  # Both consumers are connected and wait for events
+            broken_conn.lose()
+            while not get_log(caplog):  # Wait until the consumer has noticed, that the connection is lost
+                await asyncio.sleep(0)
+            queue.put_nowait(create_event(0))
+            await queue.join()
+
+        await run_until(consumers(), lose_connection())
+
+    asyncio.run(scenario())
+
+    assert not broken_conn.batches
+    assert conn.batches == [[create_row(0)]]
+
+
+@pytest.mark.parametrize("lose_connection", [False, True])
+def test_consumer_leaves_no_task_behind(lose_connection, monkeypatch):
+    """
+    Test that the consumer does not leave a task behind, that waits for the next event, neither after it was cancelled
+    while idle nor after a reconnect.
+    """
+    connections = [FakeConnection(), FakeConnection()]
+    database = FakeDatabase(*connections)
+    monkeypatch.setattr(asyncpg, "connect", database.connect)
+
+    async def scenario() -> set[asyncio.Task]:
+        queue: asyncio.Queue = asyncio.Queue()
+
+        async def wait_until_idle():
+            queue.put_nowait(create_event(0))
+            await queue.join()
+            if lose_connection:
+                connections[0].lose()
+                await wait_for_attempts(database, 2)
+            await asyncio.sleep(0)
+
+        consumer = DatabaseLogger().mqtt_consumer(queue, DATABASE_CONFIG, "worker 0", reconnect_interval=0)
+        await run_until(consumer, wait_until_idle())
+        await asyncio.sleep(0)  # A task, that was cancelled, is done after the next iteration of the event loop
+        assert queue.empty()
+        queue.put_nowait(create_event(1))  # Nobody must be waiting for this event
+        await asyncio.sleep(0)
+        assert queue.qsize() == 1
+        return asyncio.all_tasks() - {asyncio.current_task()}
+
+    assert not asyncio.run(scenario())
+    assert connections[int(lose_connection)].closed
 
 
 def test_consumer_reports_timeout_while_writing(monkeypatch, caplog):
