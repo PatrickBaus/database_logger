@@ -1,0 +1,19 @@
+.git
+.github
+.gitignore
+.pre-commit-config.yaml
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.mypy_cache
+.venv
+venv
+build
+dist
+*.egg-info
+Dockerfile
+.dockerignore
+
+# Local settings read by python-decouple. They may contain credentials and must not end up in the image.
+.env
+settings.ini
