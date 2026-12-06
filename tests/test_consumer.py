@@ -342,7 +342,7 @@ def test_consumer_closes_connection_when_cancelled(monkeypatch):
         ],
         [
             ConnectionResetError(104, "Connection reset by peer"),
-            "Connection refused by database host (database:5433). Retrying.",
+            "Connection reset by database host (database:5433). Retrying.",
         ],
         [
             OSError(113, "No route to host"),
@@ -393,6 +393,21 @@ def test_consumer_keeps_events_when_connection_is_lost(error, monkeypatch, caplo
     assert not broken_conn.batches
     assert conn.batches == [[create_row(i) for i in range(3)]]
     assert [record.levelno for record in caplog.records] == [logging.ERROR]
+
+
+def test_consumer_reports_reset_connection(monkeypatch, caplog):
+    """
+    Test that a connection, that is reset by the database host while writing, is not reported as refused. The host did
+    accept the connection, so the two must be told apart in the log.
+    """
+    broken_conn = FakeConnection(error=ConnectionResetError(104, "Connection reset by peer"))
+    conn = FakeConnection()
+    database = FakeDatabase(broken_conn, conn)
+
+    run_consumer(monkeypatch, database, [create_event(0)])
+
+    assert conn.batches == [[create_row(0)]]
+    assert get_log(caplog) == [(logging.ERROR, "Connection reset by database host (database:5433). Retrying.")]
 
 
 def test_consumer_delays_reconnect(monkeypatch, caplog, sleep_delays):

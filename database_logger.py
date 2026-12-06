@@ -482,9 +482,14 @@ class DatabaseLogger:
                     *database_config.host,
                     exc,
                 )
-            except (ConnectionRefusedError, ConnectionResetError):
+            except ConnectionRefusedError:
                 self.__logger.error(
                     "Connection refused by database host (%s:%i). Retrying.",
+                    *database_config.host,
+                )
+            except ConnectionResetError:  # The host did accept the connection, but dropped it later
+                self.__logger.error(
+                    "Connection reset by database host (%s:%i). Retrying.",
                     *database_config.host,
                 )
             except OSError as exc:
