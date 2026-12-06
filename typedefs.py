@@ -4,7 +4,7 @@ Pydantic type definitions for the input validator
 
 import re
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 # A regular expression to match a hostname with an optional port.
 # It adheres to RFC 1035 (https://www.rfc-editor.org/rfc/rfc1035) and matches ports
@@ -14,6 +14,10 @@ HOSTNAME_REGEX = (
     r"0-9A-Za-z]|-){0,61}[0-9A-Za-z])?)*\.?)(?:\:([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{"
     r"2}|655[0-2][0-9]|6553[0-5]))?$"
 )
+
+# The default of DATABASE_COMMAND_TIMEOUT in seconds. Writing a batch takes milliseconds, so this only limits the time a
+# consumer is stuck, if the database does not answer. It is also the time asyncpg allows for connecting by default.
+DEFAULT_DATABASE_COMMAND_TIMEOUT = 60
 
 
 def parse_host(host: str, default_port: int, description: str, credential_settings: str) -> tuple[str, int]:
@@ -121,12 +125,16 @@ class DatabaseParams(BaseModel):
         The password used for authentication. Set to None if no username is required
     database: str
         The database name
+    command_timeout: float, default=60
+        The time in seconds the database has to answer a query. A query, that takes longer, is cancelled and written
+        again using a new connection.
     """
 
     host: tuple[str, int]
     username: str | None
     password: str | None
     database: str
+    command_timeout: float = Field(default=DEFAULT_DATABASE_COMMAND_TIMEOUT, gt=0, allow_inf_nan=False)
 
     @field_validator("host", mode="before")
     @classmethod

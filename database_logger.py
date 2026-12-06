@@ -50,7 +50,7 @@ from paho.mqtt.reasoncodes import ReasonCode
 from pydantic import ValidationError
 
 from _version import __version__
-from typedefs import DatabaseParams, MQTTParams
+from typedefs import DEFAULT_DATABASE_COMMAND_TIMEOUT, DatabaseParams, MQTTParams
 
 POSTGRES_STMS = {
     # Inserts a batch of events in a single round trip and returns the (1-based) position of every event, that was not
@@ -89,6 +89,21 @@ POSTGRES_STMS = {
 # backlog, e.g. when catching up after a reconnect. Otherwise, events are written as soon as they arrive.
 MAX_BATCH_SIZE = 1000
 
+# A connection can break without the database host closing or resetting it, e.g. if a cable is pulled, the host is
+# powered off or a firewall forgets the connection. Neither asyncpg nor (by default) the operating system notice this.
+# A query then waits for its answer until the operating system gives up sending it, which takes about 15 minutes on
+# Linux, or forever, if nothing was sent, or if there is still something acknowledging the data. The same is true for
+# closing the connection.
+
+# The time the database has to answer a query is a setting (DATABASE_COMMAND_TIMEOUT), see DatabaseParams.
+# The time in seconds the database has to close the connection, before it is dropped
+DATABASE_CLOSE_TIMEOUT = 5
+# A consumer, that did not get an event for this time in seconds, checks its connection using a trivial query. This is
+# one query per consumer and interval, and only while there is nothing else to do.
+IDLE_CHECK_INTERVAL = 30
+# The time in seconds the database has to answer the check
+IDLE_CHECK_TIMEOUT = 10
+
 # The environment variables of the settings, that are validated. Used to report the settings, that are not valid.
 SETTING_NAMES = {
     "MQTTParams": {
@@ -102,6 +117,7 @@ SETTING_NAMES = {
         "username": "DATABASE_USER",
         "password": "DATABASE_PASSWORD",
         "database": "DATABASE_NAME",
+        "command_timeout": "DATABASE_COMMAND_TIMEOUT",
     },
 }
 
@@ -225,7 +241,13 @@ class DatabaseLogger:
         try:
             yield conn
         finally:
-            await conn.close()
+            try:
+                # This also cancels a query, that timed out, so the database does not keep working on it
+                await conn.close(timeout=DATABASE_CLOSE_TIMEOUT)
+            except TimeoutError:
+                # The host does not answer, because the connection is broken. asyncpg has dropped the connection, so
+                # there is nothing left to do. This must not replace the error or the cancellation, that got us here.
+                pass
 
     @staticmethod
     def _calculate_timeout(last_reconnect_attempt: float, reconnect_interval: float) -> float:
@@ -526,11 +548,12 @@ class DatabaseLogger:
 
     @staticmethod
     async def _get_event(
-        input_queue: asyncio.Queue[DataEventDict], connection_lost: asyncio.Future[None]
+        input_queue: asyncio.Queue[DataEventDict], connection_lost: asyncio.Future[None], timeout: float
     ) -> list[DataEventDict]:
         """
         Wait for the next event, but stop waiting as soon as the connection to the database is lost. The loss of an idle
-        connection would otherwise go unnoticed until the next event arrives.
+        connection would otherwise go unnoticed until the next event arrives. Also stop waiting after the timeout, so
+        the caller can check the connection.
 
         Parameters
         ----------
@@ -538,24 +561,26 @@ class DatabaseLogger:
             The queue to get the event from.
         connection_lost: Future
             A future, that is done as soon as the connection to the database is lost.
+        timeout: float
+            The maximum time in seconds to wait for an event.
 
         Returns
         -------
         list of DataEventDict
-            The next event or an empty list, if the connection was lost before an event arrived.
+            The next event or an empty list, if the connection was lost or the time was up before an event arrived.
         """
         get_event = asyncio.create_task(input_queue.get())
         waiting: set[asyncio.Future] = {get_event, connection_lost}
         try:
-            await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
             return [get_event.result()] if get_event.done() else []
         finally:
-            # Stop waiting, if the connection was lost or the consumer is shut down. This does not lose an event, that
-            # arrives at the same time. An event is only removed from the queue when get() returns, so it is either
-            # returned above or left in the queue. Cancelling a task, that is done, does nothing.
+            # Stop waiting, if the connection was lost, the time is up or the consumer is shut down. This does not lose
+            # an event, that arrives at the same time. An event is only removed from the queue when get() returns, so it
+            # is either returned above or left in the queue. Cancelling a task, that is done, does nothing.
             get_event.cancel()
 
-    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-statements
     async def mqtt_consumer(
         self,
         input_queue: asyncio.Queue[DataEventDict],
@@ -600,6 +625,8 @@ class DatabaseLogger:
                 async with self.database_connector(
                     hostname=database_config.host[0],
                     port=database_config.host[1],
+                    # This includes the command_timeout. Without it, a query to a host, that does not answer any more,
+                    # never returns.
                     **database_config.model_dump(exclude={"host"}),
                 ) as conn:
                     self.__logger.info(
@@ -614,7 +641,7 @@ class DatabaseLogger:
                     while "queue not done":
                         if not batch:
                             # only get new data if we have pushed everything to the DB
-                            batch.extend(await self._get_event(input_queue, connection_lost))
+                            batch.extend(await self._get_event(input_queue, connection_lost, IDLE_CHECK_INTERVAL))
                             # Do not wait for more data, but take everything that is already there
                             while batch and len(batch) < max_batch_size and not input_queue.empty():
                                 batch.append(input_queue.get_nowait())
@@ -626,6 +653,12 @@ class DatabaseLogger:
                                 *database_config.host,
                             )
                             break
+                        if not batch:
+                            # There was no event for some time. A connection, that broke without the host closing it,
+                            # e.g. because a cable was pulled, looks just like one, that works. It only shows when the
+                            # database is asked for something, so ask it. The errors are the same as when writing.
+                            await conn.execute("SELECT 1", timeout=IDLE_CHECK_TIMEOUT)
+                            continue
                         # TODO: catch asyncpg.exceptions.InvalidPasswordError
                         try:
                             await self._insert_events(conn, batch, is_retry)
@@ -726,6 +759,7 @@ class DatabaseLogger:
                 username=load_secret("DATABASE_USER"),
                 password=load_secret("DATABASE_PASSWORD"),
                 database=config("DATABASE_NAME", default="sensors"),
+                command_timeout=config("DATABASE_COMMAND_TIMEOUT", default=DEFAULT_DATABASE_COMMAND_TIMEOUT),
             )
         except UndefinedValueError as exc:
             self.__logger.error("Environment variable undefined: %s", exc)

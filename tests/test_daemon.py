@@ -19,6 +19,7 @@ from typedefs import DatabaseParams, MQTTParams
 
 ENVIRONMENT_VARIABLES = (
     "APPLICATION_LOG_LEVEL",
+    "DATABASE_COMMAND_TIMEOUT",
     "DATABASE_HOST",
     "DATABASE_NAME",
     "DATABASE_PASSWORD",
@@ -106,7 +107,9 @@ def test_run_starts_workers(environment, caplog):
         assert asyncio.run(DatabaseLogger().run()) == 0
 
     mqtt_config = MQTTParams(hosts="broker1,broker2:1884", identifier=None, username=None, password=None)
-    database_config = DatabaseParams(host="database:5432", username="user", password="secret", database="sensors")
+    database_config = DatabaseParams(
+        host="database:5432", username="user", password="secret", database="sensors", command_timeout=60
+    )
     assert [config for _, config in workers.producers] == [mqtt_config]
     assert [(config, name) for _, config, name in workers.consumers] == [
         (database_config, f"MQTT consumer {i}") for i in range(5)
@@ -137,6 +140,7 @@ def test_run_with_optional_settings(environment, tmp_path, caplog):
     environment.setenv("MQTT_CLIENT_USER", "mqtt user")
     environment.setenv("DATABASE_HOST", "database:5433")
     environment.setenv("DATABASE_NAME", "kraken")
+    environment.setenv("DATABASE_COMMAND_TIMEOUT", "7.5")
     workers = Workers(environment)
 
     with caplog.at_level(logging.INFO):
@@ -149,7 +153,13 @@ def test_run_with_optional_settings(environment, tmp_path, caplog):
     ]
     assert [(config, name) for _, config, name in workers.consumers] == [
         (
-            DatabaseParams(host="database:5433", username="user", password="database secret", database="kraken"),
+            DatabaseParams(
+                host="database:5433",
+                username="user",
+                password="database secret",
+                database="kraken",
+                command_timeout=7.5,
+            ),
             f"MQTT consumer {i}",
         )
         for i in range(2)
@@ -196,6 +206,11 @@ DATABASE_CREDENTIALS = "Credentials belong in DATABASE_USER and DATABASE_PASSWOR
         ["DATABASE_HOST", "database:99999", f"The host {INVALID_HOST} {DATABASE_CREDENTIALS}"],
         ["DATABASE_HOST", "database:", f"The host {INVALID_HOST} {DATABASE_CREDENTIALS}"],
         ["DATABASE_HOST", "database1,database2", f"The host {INVALID_HOST} {DATABASE_CREDENTIALS}"],
+        ["DATABASE_COMMAND_TIMEOUT", "", "Input should be a valid number, unable to parse string as a number"],
+        ["DATABASE_COMMAND_TIMEOUT", "1 min", "Input should be a valid number, unable to parse string as a number"],
+        ["DATABASE_COMMAND_TIMEOUT", "0", "Input should be greater than 0"],
+        ["DATABASE_COMMAND_TIMEOUT", "-60", "Input should be greater than 0"],
+        ["DATABASE_COMMAND_TIMEOUT", "inf", "Input should be a finite number"],
     ],
 )
 def test_run_with_invalid_setting(name, value, reason, environment, caplog):
