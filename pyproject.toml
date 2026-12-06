@@ -108,6 +108,10 @@ test = [
     "pytest>=9.0.3,<9.3.0",
     "pytest-cov>=7.1.0,<7.2.0",
 ]
+# Regenerates the hash-pinned requirements.txt, see scripts/update-requirements.sh
+lock = [
+    "uv>=0.13,<0.14",
+]
 # Writes _version.py from the git tag, see [tool.setuptools_scm]
 version = [
     "setuptools-scm~=10.3.4",
