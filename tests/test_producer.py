@@ -244,6 +244,19 @@ def test_producer_cycles_through_hosts(monkeypatch, caplog, sleep_delays):
     ]
 
 
+def test_producer_does_not_log_short_delays(monkeypatch, caplog, sleep_delays):
+    """
+    Test that a delay of less than half a second is not logged, because it would be shown as a delay of 0 s.
+    """
+    broker = FakeBroker(Session(connect_error=ConnectionRefusedError()))
+
+    with caplog.at_level(logging.INFO):
+        run_producer(monkeypatch, broker, reconnect_interval=0.4)
+
+    assert sleep_delays[1:] == pytest.approx([0.4], abs=0.2)
+    assert not [message for _, message in get_log(caplog) if message.startswith("Delaying")]
+
+
 @pytest.mark.parametrize(
     ["error", "level", "message", "has_traceback"],
     [
