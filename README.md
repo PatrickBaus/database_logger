@@ -135,7 +135,8 @@ password out of the log.
 ### `MQTT_CLIENT_USER`
 The username used for authentication to the [MQTT](https://en.wikipedia.org/wiki/MQTT) broker. This variable is
 optional. If it is not set, the `Kraken logger` connects without authentication. The user only needs the permission to
-subscribe to the topics below `sensors/`.
+subscribe to the topics below `sensors/`. If the broker rejects the subscription, the `Kraken logger` logs an error,
+disconnects and tries again.
 
 ### `MQTT_CLIENT_USER_FILE`
 The mount point of the Docker secret from which the `MQTT_CLIENT_USER` will be read. A username set via secrets takes

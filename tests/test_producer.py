@@ -24,14 +24,16 @@ SENSOR_UUID = "a9d2a6b5-5b0c-4b5e-9d3c-0b7a7c1c2d3e"
 @dataclass
 class Session:
     """
-    The script of one connection attempt to the fake MQTT broker. If there is no error, the stream of messages ends
-    after the last message.
+    The script of one connection attempt to the fake MQTT broker. If there is no error and the connection is not kept
+    open, the stream of messages ends after the last message.
     """
 
     connect_error: Exception | None = None  # Raised when connecting
     subscribe_error: Exception | None = None  # Raised when subscribing
+    suback: str = "Granted QoS 1"  # The answer of the broker to the subscription. RabbitMQ never grants QoS 2.
     payloads: tuple = ()  # The payload of the messages delivered
     error: Exception | None = None  # Raised after the last message
+    keep_open: bool = False  # Wait forever after the last message
 
 
 class FakeClient:
@@ -45,21 +47,27 @@ class FakeClient:
         self.kwargs = kwargs
         self.subscriptions: list[tuple[str, int]] = []
         self.connected = False
+        self.was_connected = False
 
     async def __aenter__(self):
         if self.__session is not None and self.__session.connect_error is not None:
             raise self.__session.connect_error
-        self.connected = True
+        self.connected = self.was_connected = True
         return self
 
     async def __aexit__(self, exc_type, exc, traceback):
         self.connected = False
 
-    async def subscribe(self, topic: str, qos: int) -> None:
-        """Record the subscription or raise the error of the script."""
+    async def subscribe(self, topic: str, qos: int) -> list[ReasonCode]:
+        """
+        Record the subscription or raise the error of the script. Like `aiomqtt.Client.subscribe()`, return the reason
+        codes of the SUBACK packet, one per topic. With the callback API of paho-mqtt used by aiomqtt, these are
+        `ReasonCode` objects for all versions of the MQTT protocol. A rejected subscription is returned, not raised.
+        """
         if self.__session is not None and self.__session.subscribe_error is not None:
             raise self.__session.subscribe_error
         self.subscriptions.append((topic, qos))
+        return [ReasonCode(PacketTypes.SUBACK, Session.suback if self.__session is None else self.__session.suback)]
 
     @property
     async def messages(self):
@@ -79,6 +87,8 @@ class FakeClient:
             )
         if self.__session.error is not None:
             raise self.__session.error
+        if self.__session.keep_open:
+            await asyncio.Event().wait()
 
 
 class FakeBroker:  # pylint: disable=too-few-public-methods
@@ -218,9 +228,10 @@ def test_producer_forwards_events(monkeypatch, caplog):
     assert isinstance(events[0]["timestamp"], Decimal)
     assert isinstance(events[0]["value"], Decimal)
     assert broker.clients[0].subscriptions == [("sensors/#", 2)]
-    assert get_log(caplog)[:4] == [
+    assert get_log(caplog)[:5] == [
         (logging.INFO, "Connecting producer to MQTT broker at 'broker:1883'."),
         (logging.INFO, "Successfully connected producer to MQTT broker at 'broker:1883'."),
+        (logging.DEBUG, "Subscribed to 'sensors/#': Granted QoS 1."),
         (logging.DEBUG, f"MQTT message received: ({VALID_PAYLOAD!r})."),
         (logging.DEBUG, 'MQTT message received: ({"value": 3}).'),
     ]
@@ -516,6 +527,92 @@ def test_producer_reconnects_after_error(stage, error, level, message, has_trace
     assert len(broker.clients) == 3
     assert [(record.levelno, record.getMessage()) for record in caplog.records] == [(level, message)]
     assert (caplog.records[0].exc_info is not None) == has_traceback
+
+
+@pytest.mark.parametrize("suback", ["Granted QoS 0", "Granted QoS 1", "Granted QoS 2"])
+def test_producer_accepts_any_granted_qos(suback, monkeypatch, caplog):
+    """
+    Test that a broker, that grants a lower QoS than the one requested, is not an error. RabbitMQ always grants QoS 1,
+    when asked for QoS 2.
+    """
+    broker = FakeBroker(Session(suback=suback, payloads=(VALID_PAYLOAD,)))
+
+    with caplog.at_level(logging.DEBUG):
+        events = run_producer(monkeypatch, broker)
+
+    assert len(events) == 1
+    assert get_log(caplog)[2] == (logging.DEBUG, f"Subscribed to 'sensors/#': {suback}.")
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize(
+    ["suback", "message"],
+    [
+        # The only failure known to MQTT 3.1.1 (0x80). Sent by RabbitMQ, if the user must not read the topic.
+        [
+            "Unspecified error",
+            "MQTT server (broker1:1883) rejected the subscription to 'sensors/#': Unspecified error (code 128). "
+            "Check the permissions of the MQTT user. Retrying.",
+        ],
+        # The other reasons are sent by a broker using MQTT 5
+        [
+            "Not authorized",
+            "MQTT server (broker1:1883) rejected the subscription to 'sensors/#': Not authorized (code 135). "
+            "Check the permissions of the MQTT user. Retrying.",
+        ],
+        [
+            "Topic filter invalid",
+            "MQTT server (broker1:1883) rejected the subscription to 'sensors/#': Topic filter invalid (code 143). "
+            "Retrying.",
+        ],
+    ],
+)
+def test_producer_reconnects_after_rejected_subscription(suback, message, monkeypatch, caplog, sleep_delays):
+    """
+    Test that the producer logs a subscription rejected by the broker, which is not raised by aiomqtt, and tries again
+    after the reconnect interval. RabbitMQ closes the connection after rejecting the subscription, which is not logged
+    as another error.
+    """
+    broker = FakeBroker(Session(suback=suback, error=disconnect_error()), Session(payloads=(VALID_PAYLOAD,)))
+
+    with caplog.at_level(logging.INFO):
+        events = run_producer(monkeypatch, broker, create_config("broker1,broker2:1884"), reconnect_interval=3)
+
+    assert len(events) == 1  # The event of the second session
+    assert len(broker.clients) == 3
+    assert broker.clients[0].was_connected and not broker.clients[0].connected
+    assert sleep_delays[0] == 0
+    assert sleep_delays[1:] == pytest.approx([3, 3], abs=0.5)
+    assert get_log(caplog)[:5] == [
+        (logging.INFO, "Connecting producer to MQTT broker at 'broker1:1883'."),
+        (logging.INFO, "Successfully connected producer to MQTT broker at 'broker1:1883'."),
+        (logging.ERROR, message),
+        (logging.INFO, "Delaying reconnect by 3 s."),
+        (logging.INFO, "Connecting producer to MQTT broker at 'broker2:1884'."),
+    ]
+    assert all(record.exc_info is None for record in caplog.records)
+    assert "secret" not in caplog.text
+
+
+def test_producer_leaves_broker_that_keeps_the_connection_after_rejecting_the_subscription(monkeypatch, caplog):
+    """
+    Test that the producer does not stay connected to a broker, that rejects the subscription, but keeps the connection
+    open. The producer would wait for messages, that are never sent. It disconnects and tries again.
+    """
+    broker = FakeBroker(Session(suback="Unspecified error", keep_open=True), Session(payloads=(VALID_PAYLOAD,)))
+
+    events = run_producer(monkeypatch, broker, reconnect_interval=0.1)
+
+    assert len(events) == 1  # The event of the second session
+    assert len(broker.clients) == 3
+    assert broker.clients[0].was_connected and not broker.clients[0].connected
+    assert [(record.levelno, record.getMessage()) for record in caplog.records] == [
+        (
+            logging.ERROR,
+            "MQTT server (broker:1883) rejected the subscription to 'sensors/#': Unspecified error (code 128). "
+            "Check the permissions of the MQTT user. Retrying.",
+        )
+    ]
 
 
 def test_producer_logs_connection_refused_by_real_client(caplog):
