@@ -102,7 +102,7 @@ def test_run_starts_workers(environment, caplog):
     workers = Workers(environment)
 
     with caplog.at_level(logging.INFO):
-        asyncio.run(DatabaseLogger().run())
+        assert asyncio.run(DatabaseLogger().run()) == 0
 
     mqtt_config = MQTTParams(hosts="broker1,broker2:1884", identifier=None, username=None, password=None)
     database_config = DatabaseParams(host="database:5432", username="user", password="secret", database="sensors")
@@ -159,12 +159,13 @@ def test_run_with_optional_settings(environment, tmp_path, caplog):
 @pytest.mark.parametrize("name", ["MQTT_HOST", "DATABASE_HOST", "DATABASE_USER", "DATABASE_PASSWORD"])
 def test_run_without_required_setting(name, environment, caplog):
     """
-    Test that the logger reports a required setting, that is missing, and does not start.
+    Test that the logger reports a required setting, that is missing, and does not start. It returns a non-zero exit
+    status, so that a supervisor does not take this for a clean shutdown.
     """
     environment.delenv(name)
     workers = Workers(environment)
 
-    asyncio.run(main())
+    assert asyncio.run(main()) == 1
 
     assert not workers.producers
     assert not workers.consumers
@@ -190,7 +191,7 @@ def test_run_with_invalid_setting(name, value, reason, environment, caplog):
     environment.setenv(name, value)
     workers = Workers(environment)
 
-    asyncio.run(main())
+    assert asyncio.run(main()) == 1
 
     assert not workers.producers
     assert not workers.consumers
@@ -224,7 +225,7 @@ def test_run_reports_every_invalid_setting(name, is_secret, environment, caplog)
     environment.setattr(database_logger, "load_secret" if is_secret else "config", fake_setting)
     workers = Workers(environment)
 
-    asyncio.run(main())
+    assert asyncio.run(main()) == 1
 
     assert not workers.producers
     assert not workers.consumers
@@ -241,7 +242,7 @@ def test_run_reports_all_invalid_settings(environment, caplog):
     environment.setattr(database_logger, "load_secret", lambda *args, **kwargs: 1234567890)
     workers = Workers(environment)
 
-    asyncio.run(main())
+    assert asyncio.run(main()) == 1
 
     assert not workers.producers
     assert get_log(caplog)[3:] == [
@@ -292,7 +293,7 @@ def test_run_with_unreadable_secret_file(name, create_secret_file, environment, 
     environment.setenv(name, str(secret_file))
     workers = Workers(environment)
 
-    asyncio.run(main())
+    assert asyncio.run(main()) == 1
 
     assert not workers.producers
     assert not workers.consumers
@@ -314,11 +315,12 @@ def test_every_validated_setting_has_a_name():
 @pytest.mark.parametrize("stop_signal", [signal.SIGHUP, signal.SIGTERM, signal.SIGINT])
 def test_signal_shuts_down_logger(stop_signal, environment, caplog):
     """
-    Test that the logger cancels its workers and returns without an error, if it is told to stop by a signal.
+    Test that the logger cancels its workers and returns the exit status of a clean shutdown, if it is told to stop by
+    a signal.
     """
     workers = Workers(environment, stop_signal=stop_signal)
 
-    asyncio.run(main())
+    assert asyncio.run(main()) == 0
 
     assert len(workers.producers) == 1
     assert len(workers.consumers) == 5
@@ -444,7 +446,8 @@ def test_shutdown_can_be_cancelled():
 def test_entry_point(log_level, result, environment, caplog):
     """
     Test running the logger as a script: It sets up the logging with the log level of the environment and runs the
-    logger until it returns. Here, it returns immediately, because the MQTT broker is not configured.
+    logger until it returns, then exits with the status returned by the logger. Here, it returns immediately, because
+    the MQTT broker is not configured.
     """
     environment.delenv("MQTT_HOST")
     if log_level is not None:
@@ -453,9 +456,12 @@ def test_entry_point(log_level, result, environment, caplog):
     environment.setattr(logging, "basicConfig", lambda **kwargs: logging_config.append(kwargs))
 
     with warnings.catch_warnings():  # Undo the changes of the script, when done
-        runpy.run_path(database_logger.__file__, run_name="__main__")
+        with pytest.raises(SystemExit) as exit_info:
+            runpy.run_path(database_logger.__file__, run_name="__main__")
         resource_warning_filter = warnings.filters[0]
 
+    # The configuration is not usable, so the process must not exit with the status of a clean shutdown
+    assert exit_info.value.code == 1
     assert [config["level"] for config in logging_config] == [result]
     # Mistakes managing asynchronous resources must always be reported
     assert resource_warning_filter[0] == "always"

@@ -29,6 +29,7 @@ import itertools
 import json
 import logging
 import signal
+import sys
 import warnings
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -512,10 +513,15 @@ class DatabaseLogger:
                     exc,
                 )
 
-    async def run(self, number_of_publishers: int = 5):
+    async def run(self, number_of_publishers: int = 5) -> int:
         """
         Start the daemon and keep it running through the while (True)
         loop. Execute shutdown() to kill it.
+
+        Returns
+        -------
+        int
+            The exit status of the process: 1, if the configuration is not usable, 0 otherwise.
         """
         self.__logger.warning("#################################################")
         self.__logger.warning("Starting Kraken logger v%s...", __version__)
@@ -543,10 +549,10 @@ class DatabaseLogger:
             )
         except UndefinedValueError as exc:
             self.__logger.error("Environment variable undefined: %s", exc)
-            return
+            return 1
         except SecretFileError as exc:
             self.__logger.error("Environment variable invalid: %s", exc)
-            return
+            return 1
         except ValidationError as exc:
             # Do not log the exception itself, because it contains the value of the setting, which might be a secret.
             for error in exc.errors(include_url=False, include_context=False, include_input=False):
@@ -555,7 +561,7 @@ class DatabaseLogger:
                     SETTING_NAMES[exc.title][str(error["loc"][0])],
                     error["msg"].removeprefix("Value error, "),
                 )
-            return
+            return 1
 
         if mqtt_config.identifier is None:
             self.__logger.warning(
@@ -575,6 +581,8 @@ class DatabaseLogger:
 
             # Start the MQTT producer
             task_group.create_task(self.mqtt_producer(output_queue=message_queue, mqtt_config=mqtt_config))
+
+        return 0
 
     async def shutdown(self):
         """
@@ -598,17 +606,22 @@ class DatabaseLogger:
                 self.__logger.error("Error while reaping tasks during shutdown", exc_info=result)
 
 
-async def main():
+async def main() -> int:
     """
     The main (infinite) loop, that runs until Kraken has shut down.
+
+    Returns
+    -------
+    int
+        The exit status of the process: 0 after a shutdown by a signal, 1, if the configuration is not usable.
     """
     daemon = DatabaseLogger()
     try:
-        await daemon.run()
+        return await daemon.run()
     except asyncio.CancelledError:
         # Swallow that error, because this is the root task, there is nothing
         # cancel above it.
-        pass
+        return 0
 
 
 def parse_log_level(log_level: int | str) -> int:
@@ -642,4 +655,4 @@ if __name__ == "__main__":
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    asyncio.run(main(), debug=False)
+    sys.exit(asyncio.run(main(), debug=False))
