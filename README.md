@@ -51,6 +51,9 @@ server and the [PostgreSQL](https://www.postgresql.org/) server. For passwords, 
 [docker secrets](https://docs.docker.com/engine/swarm/secrets/) and
 the corresponding variable that ends with `_FILE`.
 
+If a mandatory variable is missing or a variable is not valid, the `Kraken logger` logs an error and exits with status
+`1`. It exits with status `0`, when it is stopped by a signal (`SIGTERM`, `SIGINT` or `SIGHUP`).
+
 ### `DATABASE_HOST`
 This variable defines the hostname of the [PostgreSQL](https://www.postgresql.org/) database. It is a mandatory parameter. The syntax is either
  - `hostname` (e.g. `db-timescale-sensors`)
