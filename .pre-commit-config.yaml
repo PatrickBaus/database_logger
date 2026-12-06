@@ -41,9 +41,7 @@ repos:
         language: system
         types: [ python ]
         require_serial: true
-        args: [ --generated-members=pipe.* ]
 -   repo: https://github.com/pre-commit/mirrors-mypy
     rev: ad26ebfa797fcb9b8f83275937c1c1d6e126719c  # frozen: v2.4.1
     hooks:
     -   id: mypy
-        additional_dependencies: [ types-simplejson ]
