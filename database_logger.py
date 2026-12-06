@@ -541,15 +541,14 @@ class DatabaseLogger:
         tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
         # and stop them
         [task.cancel() for task in tasks]  # pylint: disable=expression-not-assigned
-        # finally wait for them to terminate
-        try:
-            await asyncio.gather(*tasks)
-        except asyncio.CancelledError:
-            pass
-        except Exception:  # pylint: disable=broad-except
-            # We want to catch all exceptions on shutdown, except the asyncio.CancelledError
-            # The exception will then be printed using the logger
-            self.__logger.exception("Error while reaping tasks during shutdown")
+        # finally wait for all of them to terminate. The results are collected, because gather() would otherwise raise
+        # as soon as the first task is cancelled, while the other tasks are still cleaning up.
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for result in results:
+            # We want to log all exceptions on shutdown, except the asyncio.CancelledError, which is the expected result
+            # and not an Exception
+            if isinstance(result, Exception):
+                self.__logger.error("Error while reaping tasks during shutdown", exc_info=result)
 
 
 async def main():
