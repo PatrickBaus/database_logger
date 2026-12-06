@@ -3,6 +3,7 @@ Tests for the database consumer, that writes the events to the database.
 """
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID
@@ -17,8 +18,8 @@ SENSOR_UUID = "a9d2a6b5-5b0c-4b5e-9d3c-0b7a7c1c2d3e"
 
 class FakeConnection:  # pylint: disable=too-few-public-methods
     """
-    A stand-in for the asyncpg connection, that records the rows written. It rejects rows with a `None` value and
-    reports rows, that it has already seen, as duplicates.
+    A stand-in for the asyncpg connection, that records the rows written. It rejects rows with a `None` value,
+    reports rows, that it has already seen, as duplicates and only knows the sensor with the uuid `SENSOR_UUID`.
     """
 
     def __init__(self):
@@ -26,18 +27,21 @@ class FakeConnection:  # pylint: disable=too-few-public-methods
         self.stored = set()
 
     async def fetch(self, statement, times, uuids, sids, values):
-        """Store a batch of rows or reject all of them. Returns the position of the duplicates like the database."""
+        """Store a batch of rows or reject all of them. Returns the rows, that were skipped, like the database."""
         assert statement == POSTGRES_STMS["insert_data"]
         rows = list(zip(times, uuids, sids, values))
         if any(value is None for value in values):
             raise asyncpg.exceptions.NotNullViolationError("null value")
         self.batches.append(rows)
-        duplicates = []
+        skipped = []
         for index, (time, uuid, sid, _) in enumerate(rows, start=1):
-            if (time, uuid, sid) in self.stored:
-                duplicates.append({"idx": index})
-            self.stored.add((time, uuid, sid))
-        return duplicates
+            if uuid != UUID(SENSOR_UUID):
+                skipped.append({"idx": index, "is_unknown": True})
+            elif (time, uuid, sid) in self.stored:
+                skipped.append({"idx": index, "is_unknown": False})
+            else:
+                self.stored.add((time, uuid, sid))
+        return skipped
 
 
 def create_event(index: int, **kwargs):
@@ -143,3 +147,26 @@ def test_insert_events_logs_duplicates_in_fallback(caplog):
         f"Invalid data received ({events[1]}). Dropping it.",
         f"Duplicate data received ({events[2]}). Dropping it.",
     ]
+
+
+def test_insert_events_logs_unknown_sensors(caplog):
+    """
+    Test that the events of unknown sensors are logged with the debug level only.
+    """
+    conn = FakeConnection()
+    events = [create_event(0), create_event(1, uuid="00000000-0000-0000-0000-000000000000")]
+
+    with caplog.at_level(logging.DEBUG):
+        # pylint: disable-next=protected-access
+        asyncio.run(DatabaseLogger()._insert_events(conn, events))
+
+    assert [(record.levelno, record.getMessage()) for record in caplog.records if record.name == "database_logger"] == [
+        (logging.DEBUG, f"Storing event: ({events[0]})."),
+        (logging.DEBUG, f"Data of an unknown or disabled sensor received ({events[1]}). Dropping it."),
+    ]
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        # pylint: disable-next=protected-access
+        asyncio.run(DatabaseLogger()._insert_events(conn, events[1:]))
+
+    assert not caplog.records

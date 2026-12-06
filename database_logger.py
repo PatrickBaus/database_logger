@@ -45,33 +45,34 @@ from _version import __version__
 from typedefs import DatabaseParams, MQTTParams
 
 POSTGRES_STMS = {
-    # Inserts a batch of events in a single round trip and returns the (1-based) position of every event, that is
-    # already in the database. The events are passed as one array per column.
+    # Inserts a batch of events in a single round trip and returns the (1-based) position of every event, that was not
+    # inserted, because its sensor is unknown or disabled, or because it is already in the database. The events are
+    # passed as one array per column.
     # The database rejects rows without a sensor id (sensor_data.sensor_id is NOT NULL) and duplicates. A batch is a
-    # single transaction, so one rejected row would abort all of it. Therefore, events of unknown or disabled sensors
-    # are filtered by the statement, because they do not match any row in the sensors table, and duplicates are skipped
-    # and reported instead.
+    # single transaction, so one rejected row would abort all of it. Therefore, the statement skips and reports these
+    # events instead.
     "insert_data": """
         WITH events AS (
             SELECT data.idx, data.time, sensors.id AS sensor_id, data.value
             FROM unnest($1::timestamptz[], $2::uuid[], $3::integer[], $4::numeric[])
                 WITH ORDINALITY AS data(time, uuid, sid, value, idx)
-            JOIN sensors ON sensors.uuid = data.uuid AND sensors.sensor_sid = data.sid AND sensors.enabled
+            LEFT JOIN sensors ON sensors.uuid = data.uuid AND sensors.sensor_sid = data.sid AND sensors.enabled
         ), inserted AS (
             INSERT INTO sensor_data (time, sensor_id, value)
-            SELECT time, sensor_id, value FROM events
+            SELECT time, sensor_id, value FROM events WHERE sensor_id IS NOT NULL
             ON CONFLICT DO NOTHING
             RETURNING time, sensor_id
         )
-        SELECT idx FROM (
+        SELECT idx, sensor_id IS NULL AS is_unknown FROM (
             SELECT
                 events.idx,
+                events.sensor_id,
                 inserted.sensor_id IS NOT NULL AS is_inserted,
                 row_number() OVER (PARTITION BY events.sensor_id, events.time ORDER BY events.idx) AS occurrence
             FROM events
             LEFT JOIN inserted ON inserted.sensor_id = events.sensor_id AND inserted.time = events.time
         ) AS result
-        WHERE NOT is_inserted OR occurrence > 1
+        WHERE sensor_id IS NULL OR NOT is_inserted OR occurrence > 1
         ORDER BY idx
     """,
 }
@@ -316,7 +317,7 @@ class DatabaseLogger:
         return timestamp, UUID(str(item["uuid"])), item.get("sid", 0), item["value"]
 
     @staticmethod
-    async def _insert_rows(conn: asyncpg.Connection, rows: list[DatabaseRow]) -> list[int]:
+    async def _insert_rows(conn: asyncpg.Connection, rows: list[DatabaseRow]) -> dict[int, bool]:
         """
         Write rows to the database using a single round trip and a single transaction.
 
@@ -329,17 +330,18 @@ class DatabaseLogger:
 
         Returns
         -------
-        list of int
-            The indices of the rows, that were not inserted, because they are already in the database.
+        dict of int and bool
+            The indices of the rows, that were not inserted. The value is `True`, if the sensor is unknown or disabled,
+            and `False`, if the row is already in the database.
         """
         # The statement takes one array per column
-        duplicates = await conn.fetch(POSTGRES_STMS["insert_data"], *zip(*rows))
-        return [record["idx"] - 1 for record in duplicates]  # The database starts counting at 1
+        skipped = await conn.fetch(POSTGRES_STMS["insert_data"], *zip(*rows))
+        return {record["idx"] - 1: record["is_unknown"] for record in skipped}  # The database starts counting at 1
 
     async def _insert_events(self, conn: asyncpg.Connection, events: list[DataEventDict]) -> None:
         """
-        Write a batch of events to the database using a single round trip. Malformed events and duplicates are dropped
-        and logged.
+        Write a batch of events to the database using a single round trip. Malformed events, duplicates and events of
+        unknown or disabled sensors are dropped and logged.
 
         Parameters
         ----------
@@ -359,29 +361,39 @@ class DatabaseLogger:
         if not rows:
             return
 
-        duplicates: list[DataEventDict] = []
+        # The indices of the events, that were not inserted. True, if the sensor is unknown, False if it is a duplicate.
+        skipped: dict[int, bool] = {}
+        invalid: set[int] = set()
         try:
-            duplicates = [valid_events[index] for index in await self._insert_rows(conn, rows)]
+            skipped = await self._insert_rows(conn, rows)
         except (
             asyncpg.exceptions.DataError,
             asyncpg.exceptions.IntegrityConstraintViolationError,
         ):
             # At least one of the rows was rejected, and the database has rolled back the whole batch. Insert the rows
             # one by one to store the good ones and drop the bad ones.
-            for item, row in zip(valid_events, rows):
+            for index, row in enumerate(rows):
                 try:
-                    if await self._insert_rows(conn, [row]):
-                        duplicates.append(item)
+                    for is_unknown in (await self._insert_rows(conn, [row])).values():
+                        skipped[index] = is_unknown
                 except (
                     asyncpg.exceptions.DataError,
                     asyncpg.exceptions.IntegrityConstraintViolationError,  # e.g. a value that is NULL
                 ):
-                    self.__logger.warning("Invalid data received (%s). Dropping it.", item)
-        for item in duplicates:
-            self.__logger.warning("Duplicate data received (%s). Dropping it.", item)
-        if self.__logger.isEnabledFor(logging.DEBUG):
-            for item in events:
-                self.__logger.debug("Storing event: (%s).", item)
+                    invalid.add(index)
+
+        is_debug = self.__logger.isEnabledFor(logging.DEBUG)
+        for index, item in enumerate(valid_events):
+            if index in invalid:
+                self.__logger.warning("Invalid data received (%s). Dropping it.", item)
+            elif index not in skipped:
+                if is_debug:
+                    self.__logger.debug("Storing event: (%s).", item)
+            elif skipped[index]:
+                if is_debug:
+                    self.__logger.debug("Data of an unknown or disabled sensor received (%s). Dropping it.", item)
+            else:
+                self.__logger.warning("Duplicate data received (%s). Dropping it.", item)
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments
     async def mqtt_consumer(
