@@ -2,12 +2,11 @@
 
 [Full report](https://htmlpreview.github.io/?https://github.com/PatrickBaus/database_logger/blob/python-coverage-comment-action-data/htmlcov/index.html)
 
-| Name                |    Stmts |     Miss |   Branch |   BrPart |   Cover |   Missing |
-|-------------------- | -------: | -------: | -------: | -------: | ------: | --------: |
-| database\_logger.py |      209 |      104 |       50 |        0 |     49% |178-184, 188, 212-288, 420-474, 485-530, 536-552, 559-565 |
-| **TOTAL**           |  **233** |  **104** |   **56** |    **0** | **54%** |           |
+| Name      |    Stmts |     Miss |   Branch |   BrPart |    Cover |   Missing |
+|---------- | -------: | -------: | -------: | -------: | -------: | --------: |
+| **TOTAL** |  **237** |    **0** |   **58** |    **0** | **100%** |           |
 
-1 file skipped due to complete coverage.
+2 files skipped due to complete coverage.
 
 
 ## Setup coverage badge
