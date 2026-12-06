@@ -2,7 +2,9 @@
 Tests for the helper functions of the database logger.
 """
 
+import errno
 import logging
+import os
 from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID
@@ -10,7 +12,8 @@ from uuid import UUID
 import pytest
 from decouple import UndefinedValueError
 
-from database_logger import DatabaseLogger, load_secret, parse_log_level
+import database_logger
+from database_logger import DatabaseLogger, SecretFileError, load_secret, parse_log_level
 
 SENSOR_UUID = "a9d2a6b5-5b0c-4b5e-9d3c-0b7a7c1c2d3e"
 
@@ -89,6 +92,59 @@ def test_load_secret_undefined(monkeypatch):
 
     with pytest.raises(UndefinedValueError):
         load_secret("MY_SECRET")
+
+
+def test_load_secret_missing_file(monkeypatch, tmp_path):
+    """
+    Test that a secrets file, that does not exist, is reported with the name of its environment variable, and that
+    the environment variable of the secret is not used in its place.
+    """
+    secret_file = tmp_path / "my_secret"
+    monkeypatch.setenv("MY_SECRET", "foo")
+    monkeypatch.setenv("MY_SECRET_FILE", str(secret_file))
+
+    with pytest.raises(SecretFileError) as exc_info:
+        load_secret("MY_SECRET", default="baz")
+
+    assert str(exc_info.value) == f"MY_SECRET_FILE: Cannot read '{secret_file}': No such file or directory."
+
+
+def test_load_secret_file_without_permission(monkeypatch, tmp_path):
+    """
+    Test that a secrets file, that must not be read by the logger, is reported with the name of its environment
+    variable. The file cannot be protected from the superuser, so opening it is replaced here.
+    """
+    secret_file = tmp_path / "my_secret"
+
+    def fake_open(file, *_args, **_kwargs):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), file)
+
+    monkeypatch.setattr(database_logger, "open", fake_open, raising=False)
+    monkeypatch.delenv("MY_SECRET", raising=False)
+    monkeypatch.setenv("MY_SECRET_FILE", str(secret_file))
+
+    with pytest.raises(SecretFileError) as exc_info:
+        load_secret("MY_SECRET")
+
+    assert str(exc_info.value) == f"MY_SECRET_FILE: Cannot read '{secret_file}': Permission denied."
+
+
+def test_load_secret_from_binary_file(monkeypatch, tmp_path):
+    """
+    Test that a secrets file, that is not a text file, is reported with the name of its environment variable and
+    without any of its content.
+    """
+    secret_file = tmp_path / "my_secret"
+    secret_file.write_bytes(b"bar\xff\n")
+    monkeypatch.delenv("MY_SECRET", raising=False)
+    monkeypatch.setenv("MY_SECRET_FILE", str(secret_file))
+
+    with pytest.raises(SecretFileError) as exc_info:
+        load_secret("MY_SECRET")
+
+    assert str(exc_info.value) == f"MY_SECRET_FILE: '{secret_file}' is not a valid UTF-8 text file."
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__
 
 
 def test_parse_event():

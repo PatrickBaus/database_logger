@@ -250,6 +250,58 @@ def test_run_reports_all_invalid_settings(environment, caplog):
     ]
 
 
+def missing_secret_file(path):
+    """A secrets file, that does not exist."""
+    return f"Cannot read '{path}': No such file or directory."
+
+
+def secret_directory(path):
+    """A directory in place of the secrets file."""
+    path.mkdir()
+    return f"Cannot read '{path}': Is a directory."
+
+
+def unreadable_secret_file(path):
+    """A secrets file, that the logger is not allowed to read."""
+    path.write_text("my secret\n", encoding="utf-8")
+    path.chmod(0o000)
+    return f"Cannot read '{path}': Permission denied."
+
+
+def binary_secret_file(path):
+    """A secrets file, that is not a text file."""
+    path.write_bytes(b"my secret\xff\n")
+    return f"'{path}' is not a valid UTF-8 text file."
+
+
+@pytest.mark.parametrize(
+    "name", ["MQTT_CLIENT_USER_FILE", "MQTT_CLIENT_PASSWORD_FILE", "DATABASE_USER_FILE", "DATABASE_PASSWORD_FILE"]
+)
+@pytest.mark.parametrize(
+    "create_secret_file", [missing_secret_file, secret_directory, unreadable_secret_file, binary_secret_file]
+)
+def test_run_with_unreadable_secret_file(name, create_secret_file, environment, tmp_path, caplog):
+    """
+    Test that the logger reports a secrets file, that cannot be read, the same way as a setting, that is not valid, and
+    does not start. The content of the file must not be logged.
+    """
+    if create_secret_file is unreadable_secret_file and os.geteuid() == 0:
+        pytest.skip("The superuser can read every file.")
+    secret_file = tmp_path / "my_secret_file"
+    reason = create_secret_file(secret_file)
+    environment.setenv(name, str(secret_file))
+    workers = Workers(environment)
+
+    asyncio.run(main())
+
+    assert not workers.producers
+    assert not workers.consumers
+    assert get_log(caplog)[3:] == [(logging.ERROR, f"Environment variable invalid: {name}: {reason}")]
+    assert caplog.records[3].exc_info is None
+    assert "my secret" not in caplog.text
+    assert "0xff" not in caplog.text
+
+
 def test_every_validated_setting_has_a_name():
     """
     Test that the logger knows the environment variable of every setting, that is validated.
