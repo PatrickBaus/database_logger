@@ -12,6 +12,7 @@ import logging
 import struct
 from collections.abc import Awaitable, Callable
 
+import database_logger
 from database_logger import DatabaseLogger
 from tests.helpers import run_until
 from typedefs import DatabaseParams
@@ -62,9 +63,9 @@ async def terminate_idle_connection(reader: asyncio.StreamReader, writer: asynci
         writer.close()
 
 
-def get_first_error(caplog, handler: ConnectionHandler) -> str:
+def get_first_error(caplog, handler: ConnectionHandler, has_event: bool = True) -> str:
     """
-    Run the consumer with a single event against a local TCP server, until it has logged an error.
+    Run the consumer against a local TCP server, until it has logged an error.
 
     Parameters
     ----------
@@ -72,6 +73,8 @@ def get_first_error(caplog, handler: ConnectionHandler) -> str:
         The pytest fixture, that captures the log.
     handler: Callable
         Called with the stream reader and the stream writer of each connection made by asyncpg.
+    has_event: bool, default=True
+        If set, there is an event for the consumer to write. Otherwise, it is idle.
 
     Returns
     -------
@@ -97,9 +100,10 @@ def get_first_error(caplog, handler: ConnectionHandler) -> str:
             {"host": f"127.0.0.1:{port}", "username": "user", "password": "secret", "database": "sensors"}
         )
         queue: asyncio.Queue = asyncio.Queue()
-        queue.put_nowait(
-            {"timestamp": 1700000000, "uuid": "a9d2a6b5-5b0c-4b5e-9d3c-0b7a7c1c2d3e", "sid": 0, "value": 1}
-        )
+        if has_event:
+            queue.put_nowait(
+                {"timestamp": 1700000000, "uuid": "a9d2a6b5-5b0c-4b5e-9d3c-0b7a7c1c2d3e", "sid": 0, "value": 1}
+            )
         try:
             consumer = DatabaseLogger().mqtt_consumer(queue, database_config, "worker 0", reconnect_interval=0)
             await run_until(consumer, wait_for_error())
@@ -127,5 +131,17 @@ def test_asyncpg_error_of_connection_closed_by_database_before_writing(caplog):
     while it was idle, when writing the next event.
     """
     error = get_first_error(caplog, terminate_idle_connection)
+
+    assert error == "Connection to database host (127.0.0.1:port) lost. Reconnecting."
+
+
+def test_asyncpg_error_of_connection_closed_by_database_before_checking(caplog, monkeypatch):
+    """
+    Test that asyncpg still raises the error, by which the consumer recognizes a connection, that the database closed
+    while it was idle, when checking the connection.
+    """
+    monkeypatch.setattr(database_logger, "IDLE_CHECK_INTERVAL", 0)  # Check at once
+
+    error = get_first_error(caplog, terminate_idle_connection, has_event=False)
 
     assert error == "Connection to database host (127.0.0.1:port) lost. Reconnecting."

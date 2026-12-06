@@ -31,7 +31,8 @@ import logging
 import signal
 import sys
 import warnings
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import TypedDict, cast
@@ -183,6 +184,33 @@ def load_secret(name: str, *args, **kwargs) -> str:
         return config(name, *args, **kwargs)
     except UndefinedValueError:
         raise UndefinedValueError(f"{name} not found. Declare it as env var or define a default value.") from None
+
+
+@contextmanager
+def closed_connection_as_lost() -> Iterator[None]:
+    """
+    Raise the error of asyncpg for a query on a connection, that the database has just closed, as a lost connection.
+
+    asyncpg raises an `InternalClientError`, if the database closes an idle connection, e.g. because it is terminated by
+    an administrator, and the query is started before the socket is closed. The database sends an error first, which
+    asyncpg does not expect without a query. It drops the error, waits for the database to recover from it (state 2),
+    rejects the query, because it cannot switch to the state of the query, and closes the connection. asyncpg does not
+    use an exception of its own, so it can only be told apart by its message, which does not help the user. Should
+    asyncpg ever change it, the error is raised as is.
+
+    Raises
+    ------
+    asyncpg.exceptions.ConnectionDoesNotExistError
+        If the connection was closed by the database right before the query.
+    """
+    try:
+        yield
+    except asyncpg.exceptions.InternalClientError as exc:
+        if str(exc).endswith("; another operation (2) is in progress"):
+            raise asyncpg.exceptions.ConnectionDoesNotExistError(
+                "connection was closed by the database before the query was sent"
+            ) from exc
+        raise
 
 
 class DataEventDict(TypedDict):
@@ -464,20 +492,8 @@ class DatabaseLogger:
             If the connection is lost while writing or was closed by the database right before.
         """
         # The statement takes one array per column
-        try:
+        with closed_connection_as_lost():
             skipped = await conn.fetch(POSTGRES_STMS["insert_data"], *zip(*rows))
-        except asyncpg.exceptions.InternalClientError as exc:
-            if str(exc).endswith("; another operation (2) is in progress"):
-                # Raised by asyncpg, if the database closes an idle connection, e.g. because it is terminated by an
-                # administrator, and the query is started before the socket is closed. The database sends an error
-                # first, which asyncpg does not expect without a query. It drops the error, waits for the database to
-                # recover from it (state 2), rejects the query, because it cannot switch to the state of the query, and
-                # closes the connection. asyncpg does not use an exception of its own, so it can only be told apart by
-                # its message, which does not help the user. Should asyncpg ever change it, the error is raised as is.
-                raise asyncpg.exceptions.ConnectionDoesNotExistError(
-                    "connection was closed by the database before the query was sent"
-                ) from exc
-            raise
         return {record["idx"] - 1: record["is_unknown"] for record in skipped}  # The database starts counting at 1
 
     async def _insert_events(
@@ -657,7 +673,8 @@ class DatabaseLogger:
                             # There was no event for some time. A connection, that broke without the host closing it,
                             # e.g. because a cable was pulled, looks just like one, that works. It only shows when the
                             # database is asked for something, so ask it. The errors are the same as when writing.
-                            await conn.execute("SELECT 1", timeout=IDLE_CHECK_TIMEOUT)
+                            with closed_connection_as_lost():
+                                await conn.execute("SELECT 1", timeout=IDLE_CHECK_TIMEOUT)
                             continue
                         # TODO: catch asyncpg.exceptions.InvalidPasswordError
                         try:
