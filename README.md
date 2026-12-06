@@ -120,7 +120,8 @@ The name of the database that contains the two tables `sensors` and `sensor_data
 The time in seconds the database has to answer a query. By default, this is `60`. If there is no answer in time, the
 connection is considered broken, e.g. because the database host was powered off or a firewall dropped the connection.
 The logger then reconnects and writes the data again. Writing normally takes milliseconds, so there is no need to change
-it, unless the database is known to block writes for longer.
+it, unless the database is known to block writes for longer. The same time limits each attempt to connect to the
+database.
 
 ### `MQTT_HOST`
 The hostname(s) of the [MQTT](https://en.wikipedia.org/wiki/MQTT) broker used to publish the sensor data. Multiple hostnames can be supplied to connect

@@ -324,6 +324,7 @@ def test_consumer_writes_backlog_as_batch(monkeypatch, caplog):
             "port": 5433,
             # Without it, a query to a host, that does not answer any more, never returns
             "command_timeout": 60,
+            "timeout": 60,  # The same time limits connecting to it
         }
     ]
     assert conn.batches == [[create_row(i) for i in range(10)]]
