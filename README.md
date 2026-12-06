@@ -1,6 +1,5 @@
 [![GitHub release](https://img.shields.io/github/release/PatrickBaus/database_logger.svg)](https://github.com/PatrickBaus/database_logger/releases/latest)
 [![CI](https://github.com/PatrickBaus/database_logger/actions/workflows/ci.yml/badge.svg)](https://github.com/PatrickBaus/database_logger/actions/workflows/ci.yml)
-[![pylint](https://github.com/PatrickBaus/database_logger/actions/workflows/pylint.yml/badge.svg)](https://github.com/PatrickBaus/database_logger/actions/workflows/pylint.yml)
 [![code style](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 [![License: GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue.svg)](LICENSE)
 [![Docker](https://img.shields.io/badge/docker-%230db7ed.svg?style=flat&logo=docker&logoColor=white)](https://github.com/PatrickBaus/database_logger/pkgs/container/database_logger)

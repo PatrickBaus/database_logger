@@ -51,6 +51,25 @@ profile = "black"
 [tool.black]
 line-length = 120
 
+[tool.coverage.run]
+branch = true
+# python-coverage-comment-action needs relative paths in the .coverage file
+relative_files = true
+# Only the code of the logger is measured, not the tests
+source = ["."]
+omit = ["tests/*"]
+
+[tool.coverage.report]
+# No fail_under yet: the connection handling in database_logger.py is not covered by tests
+show_missing = true
+skip_covered = true
+exclude_also = [
+    # Only evaluated by the type checker
+    "if TYPE_CHECKING:",
+    # The entry point of the logger. Its parts are tested separately.
+    'if __name__ == "__main__":',
+]
+
 [tool.pytest.ini_options]
 markers = [
     # conftest.py reorders tests moving slow ones to the end of the list
@@ -83,6 +102,7 @@ lint = [
 ]
 test = [
     "pytest>=9.0.3,<9.3.0",
+    "pytest-cov>=7.1.0,<7.2.0",
 ]
 
 [tool.setuptools.dynamic]
