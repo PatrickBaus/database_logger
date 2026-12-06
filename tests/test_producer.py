@@ -30,7 +30,9 @@ class Session:
 
     connect_error: Exception | None = None  # Raised when connecting
     subscribe_error: Exception | None = None  # Raised when subscribing
-    suback: str = "Granted QoS 1"  # The answer of the broker to the subscription. RabbitMQ never grants QoS 2.
+    # The answer of the broker to the subscription or None for an answer without a reason code. RabbitMQ never grants
+    # QoS 2.
+    suback: str | None = "Granted QoS 1"
     payloads: tuple = ()  # The payload of the messages delivered
     error: Exception | None = None  # Raised after the last message
     keep_open: bool = False  # Wait forever after the last message
@@ -67,7 +69,8 @@ class FakeClient:
         if self.__session is not None and self.__session.subscribe_error is not None:
             raise self.__session.subscribe_error
         self.subscriptions.append((topic, qos))
-        return [ReasonCode(PacketTypes.SUBACK, Session.suback if self.__session is None else self.__session.suback)]
+        suback = Session.suback if self.__session is None else self.__session.suback
+        return [] if suback is None else [ReasonCode(PacketTypes.SUBACK, suback)]
 
     @property
     async def messages(self):
@@ -564,6 +567,11 @@ def test_producer_accepts_any_granted_qos(suback, monkeypatch, caplog):
             "Topic filter invalid",
             "MQTT server (broker1:1883) rejected the subscription to 'sensors/#': Topic filter invalid (code 143). "
             "Retrying.",
+        ],
+        # An answer without a reason code violates the protocol. It must not stop the logger.
+        [
+            None,
+            "MQTT server (broker1:1883) did not tell, whether it accepted the subscription to 'sensors/#'. Retrying.",
         ],
     ],
 )

@@ -328,19 +328,30 @@ class DatabaseLogger:
                     # aiomqtt does not raise, if the broker rejects the subscription. It returns the reason codes of the
                     # SUBACK packet, one per topic. With the callback API of paho-mqtt used by aiomqtt, these are
                     # ReasonCode objects for all versions of the MQTT protocol.
-                    reason = cast("list[ReasonCode]", await client.subscribe("sensors/#", qos=2))[0]
-                    if reason.is_failure:
-                        # MQTT 3.1.1 only knows a single failure (128, "Unspecified error"). RabbitMQ sends it, if the
-                        # user must not read the topic.
-                        is_permission_error = reason.getName() in ("Unspecified error", "Not authorized")
-                        self.__logger.error(
-                            "MQTT server (%s:%i) rejected the subscription to 'sensors/#': %s (code %i).%s Retrying.",
-                            hostname,
-                            port,
-                            reason.getName(),
-                            reason.value,
-                            " Check the permissions of the MQTT user." if is_permission_error else "",
-                        )
+                    reasons = cast("list[ReasonCode]", await client.subscribe("sensors/#", qos=2))
+                    if not reasons or reasons[0].is_failure:
+                        if reasons:
+                            # MQTT 3.1.1 only knows a single failure (128, "Unspecified error"). RabbitMQ sends it, if
+                            # the user must not read the topic.
+                            is_permission_error = reasons[0].getName() in ("Unspecified error", "Not authorized")
+                            self.__logger.error(
+                                "MQTT server (%s:%i) rejected the subscription to 'sensors/#': %s (code %i).%s"
+                                " Retrying.",
+                                hostname,
+                                port,
+                                reasons[0].getName(),
+                                reasons[0].value,
+                                " Check the permissions of the MQTT user." if is_permission_error else "",
+                            )
+                        else:
+                            # A SUBACK packet without a reason code violates the protocol. There is no telling, whether
+                            # the broker has accepted the subscription, so do not rely on it.
+                            self.__logger.error(
+                                "MQTT server (%s:%i) did not tell, whether it accepted the subscription to"
+                                " 'sensors/#'. Retrying.",
+                                hostname,
+                                port,
+                            )
                         # Do not stay connected to a broker, that does not send any messages. Leave the connection and
                         # try again later. RabbitMQ closes the connection itself after rejecting the subscription. Give
                         # it the time to do so, because aiomqtt logs a traceback (asyncio: "Exception in callback"), if
@@ -349,7 +360,7 @@ class DatabaseLogger:
                             await asyncio.wait_for(anext(client.messages), timeout=min(1.0, reconnect_interval))
                         continue
                     # The broker may grant a lower QoS than requested. RabbitMQ always grants QoS 1 instead of QoS 2.
-                    self.__logger.debug("Subscribed to 'sensors/#': %s.", reason.getName())
+                    self.__logger.debug("Subscribed to 'sensors/#': %s.", reasons[0].getName())
                     async for message in client.messages:
                         # if message.topic.matches("sensors/+/+/+"):
                         self.__logger.debug("MQTT message received: (%s).", message.payload)
