@@ -182,7 +182,9 @@ The setting is applied to new connections.
 
 # Logging
 The database logger, by default, only logs connection attempts and errors. Events, that are dropped, because they
-are malformed or already stored in the database, are logged as warnings. Setting the log level to `DEBUG` will print all
+are malformed or already stored in the database, are logged as warnings. If writing to the database was interrupted,
+e.g. by a lost connection, the events are written again and those, that the database had already stored, are only logged
+with the `DEBUG` level. Setting the log level to `DEBUG` will print all
 data events received and stored in the database, and the events, that are dropped, because their sensor is unknown or
 disabled. To keep the log file from quickly growing to enormous size it is recommended to limit its size in the
 `docker-compose.yml` file.

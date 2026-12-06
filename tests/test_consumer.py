@@ -488,6 +488,65 @@ def test_consumer_reports_lost_connection(error, message, monkeypatch, caplog):
     assert caplog.records[0].exc_info is None
 
 
+class LostReplyConnection(FakeConnection):
+    """
+    A connection, that is lost after the database has stored the rows, but before its reply arrives.
+    """
+
+    def __init__(self, reply_error: Exception):
+        super().__init__()
+        self.__reply_error = reply_error
+
+    async def fetch(self, statement, times, uuids, sids, values):
+        """Store the rows, then raise the error of a lost connection or a timeout instead of returning the reply."""
+        await super().fetch(statement, times, uuids, sids, values)
+        raise self.__reply_error
+
+
+@pytest.mark.parametrize("error", [lost_connection(), TimeoutError()])
+def test_consumer_does_not_report_its_own_retry_as_duplicates(error, monkeypatch, caplog):
+    """
+    Test that the events are not reported as duplicates of the sender, if the database has stored them, but the
+    connection was lost before the reply arrived. The batch is written again using the next connection and the database
+    skips the events it already has. These are only logged with the debug level, while the events, that are received
+    later, are treated as usual.
+    """
+    broken_conn = LostReplyConnection(error)
+    conn = FakeConnection()
+    conn.stored = broken_conn.stored  # Both connections write to the same database
+    database = FakeDatabase(broken_conn, conn)
+    monkeypatch.setattr(asyncpg, "connect", database.connect)
+    events = [create_event(i) for i in range(3)]
+
+    async def scenario() -> None:
+        queue: asyncio.Queue = asyncio.Queue()
+
+        async def publish_events():
+            for event in events:
+                queue.put_nowait(event)
+            await queue.join()
+            # The batch, that was interrupted, is done. A duplicate, that is received now, is a duplicate of the sender.
+            queue.put_nowait(events[0])
+            await queue.join()
+
+        consumer = DatabaseLogger().mqtt_consumer(queue, DATABASE_CONFIG, "worker 0", reconnect_interval=0)
+        await run_until(consumer, publish_events())
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(scenario())
+
+    assert broken_conn.batches == [[create_row(i) for i in range(3)]]
+    assert conn.batches == [[create_row(i) for i in range(3)], [create_row(0)]]
+    assert len(conn.stored) == 3
+    assert [entry for entry in get_log(caplog) if entry[0] != logging.INFO][1:] == [
+        *(
+            (logging.DEBUG, f"Data already stored, probably by the write that was interrupted ({event}). Dropping it.")
+            for event in events
+        ),
+        (logging.WARNING, f"Duplicate data received ({events[0]}). Dropping it."),
+    ]
+
+
 def test_consumer_reports_connection_lost_while_idle(monkeypatch, caplog):
     """
     Test that a connection, that was lost while the consumer was waiting for events, is reported as lost. asyncpg only
