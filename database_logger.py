@@ -45,8 +45,9 @@ from _version import __version__
 from typedefs import DatabaseParams, MQTTParams
 
 POSTGRES_STMS = {
-    # Unknown or disabled sensors do not match any row in the sensors table and duplicates are skipped by the database,
-    # so a single bad row cannot abort a whole batch of inserts.
+    # The database rejects rows without a sensor id (sensor_data.sensor_id is NOT NULL) and duplicates. A batch is a
+    # single transaction, so one rejected row would abort all of it. Therefore, events of unknown or disabled sensors
+    # are filtered by the statement, because they do not match any row in the sensors table, and duplicates are skipped.
     "insert_data": "INSERT INTO sensor_data (time, sensor_id, value) SELECT $1, id, $4 FROM sensors WHERE"
     " uuid=$2 AND sensor_sid=$3 AND enabled ON CONFLICT DO NOTHING",
 }
@@ -323,7 +324,7 @@ class DatabaseLogger:
                 try:
                     await conn.execute(POSTGRES_STMS["insert_data"], *row)
                 except asyncpg.exceptions.IntegrityConstraintViolationError:
-                    pass  # unknown sensors or duplicate entries
+                    pass  # rejected by a constraint, e.g. a value that is NULL
                 except asyncpg.exceptions.DataError:
                     self.__logger.warning("Invalid data received (%s). Dropping it.", row)
         if self.__logger.isEnabledFor(logging.DEBUG):
