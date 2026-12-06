@@ -34,12 +34,15 @@ import warnings
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import TypedDict
+from typing import TypedDict, cast
 from uuid import UUID
 
 import aiomqtt
 import asyncpg
 from decouple import UndefinedValueError, config
+from paho.mqtt.client import convert_connack_rc_to_reason_code
+from paho.mqtt.enums import ConnackCode
+from paho.mqtt.reasoncodes import ReasonCode
 from pydantic import ValidationError
 
 from _version import __version__
@@ -273,6 +276,25 @@ class DatabaseLogger:
                             self.__logger.warning(
                                 "Received invalid message '%s' on channel '%s'.", message.payload, message.topic
                             )
+            except aiomqtt.exceptions.MqttConnectError as exc:
+                # The broker answered, but rejected the connection. paho-mqtt reports the reason as a ReasonCode for all
+                # versions of the MQTT protocol, aiomqtt accepts the return code of an MQTT 3.1.1 CONNACK (int) as well.
+                reason = (
+                    exc.rc
+                    if isinstance(exc.rc, ReasonCode)
+                    else convert_connack_rc_to_reason_code(cast(ConnackCode, exc.rc))  # Any unknown int is accepted
+                )
+                # This is most likely an error of the configuration, so tell the user where to look. Do not log the
+                # credentials.
+                is_login_error = reason.getName() in ("Bad user name or password", "Not authorized")
+                self.__logger.error(
+                    "MQTT server (%s:%i) rejected the connection: %s (code %i).%s Retrying.",
+                    hostname,
+                    port,
+                    reason.getName(),
+                    exc.rc.value if isinstance(exc.rc, ReasonCode) else exc.rc,
+                    " Check MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD." if is_login_error else "",
+                )
             except aiomqtt.MqttCodeError as exc:
                 # The paho mqtt error codes can be found here:
                 # https://github.com/eclipse/paho.mqtt.python/blob/master/src/paho/mqtt/reasoncodes.py
