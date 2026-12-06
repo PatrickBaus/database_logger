@@ -291,6 +291,15 @@ class DatabaseLogger:
                         hostname,
                         port,
                     )
+                elif isinstance(exc.__context__, OSError):
+                    # Any other error of the socket, e.g. the hostname cannot be resolved or there is no route to the
+                    # host. This must be tested after the timeout, because its context is a TimeoutError (an OSError).
+                    self.__logger.warning(
+                        "Connection to MQTT server (%s:%i) failed: %s. Retrying.",
+                        hostname,
+                        port,
+                        exc,
+                    )
                 else:
                     self.__logger.exception("Connection error. Retrying.")
 
