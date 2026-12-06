@@ -355,9 +355,12 @@ def test_consumer_closes_connection_when_cancelled(monkeypatch):
             asyncpg.exceptions.InvalidPasswordError('password authentication failed for user "user"'),
             'Database connection (database:5433) error: password authentication failed for user "user". Retrying.',
         ],
-        [
-            asyncpg.exceptions.InterfaceError("connection is closed"),
-            "Database connection (database:5433) error: connection is closed. Retrying.",
+        [  # asyncpg raises an `InterfaceError`, if it cannot complete the authentication requested by the database
+            asyncpg.exceptions.InterfaceError(
+                "could not verify server signature for SCRAM authentication: scram-sha-256"
+            ),
+            "Database connection (database:5433) error: could not verify server signature for SCRAM authentication: "
+            "scram-sha-256. Retrying.",
         ],
         [
             asyncpg.exceptions.InternalClientError("unexpected message"),
@@ -370,6 +373,15 @@ def test_consumer_closes_connection_when_cancelled(monkeypatch):
         [  # The connection is dropped right after it was accepted
             ConnectionResetError(104, "Connection reset by peer"),
             "Connection reset by database host (database:5433). Retrying.",
+        ],
+        [  # The connection is closed while asyncpg asks for an encrypted connection, e.g. by a proxy without a backend
+            ConnectionError("unexpected connection_lost() call"),
+            "Connection closed by database host (database:5433). Retrying.",
+        ],
+        [  # The host answers the request for an encrypted connection, but it is not a PostgreSQL server
+            ConnectionError('PostgreSQL server at "database:5433" rejected SSL upgrade'),
+            'Socket error on the connection to the database (database:5433): PostgreSQL server at "database:5433" '
+            "rejected SSL upgrade. Retrying.",
         ],
         [  # The connection is dropped later during the handshake
             asyncpg.exceptions.ConnectionDoesNotExistError("connection was closed in the middle of operation"),

@@ -595,6 +595,15 @@ class DatabaseLogger:
                         "Connection to database host (%s:%i) timed out. Retrying.",
                         *database_config.host,
                     )
+                elif isinstance(exc, ConnectionError) and str(exc) == "unexpected connection_lost() call":
+                    # Raised by asyncpg, if the connection is closed, but not reset, before the host answered the
+                    # request for an encrypted connection, e.g. by a proxy, that cannot reach the database. asyncpg
+                    # does not use an exception of its own, so it can only be told apart by its message, which does
+                    # not help the user. Should asyncpg ever change it, the error is reported as a socket error.
+                    self.__logger.error(
+                        "Connection closed by database host (%s:%i). Retrying.",
+                        *database_config.host,
+                    )
                 else:
                     self.__logger.error(
                         "Socket error on the connection to the database (%s:%i): %s. Retrying.",
