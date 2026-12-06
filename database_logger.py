@@ -641,6 +641,8 @@ class DatabaseLogger:
                 async with self.database_connector(
                     hostname=database_config.host[0],
                     port=database_config.host[1],
+                    # A host, that drops all packets, does not answer the connection attempt either
+                    timeout=database_config.command_timeout,
                     # This includes the command_timeout. Without it, a query to a host, that does not answer any more,
                     # never returns.
                     **database_config.model_dump(exclude={"host"}),
