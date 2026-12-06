@@ -45,9 +45,44 @@ from _version import __version__
 from typedefs import DatabaseParams, MQTTParams
 
 POSTGRES_STMS = {
-    "insert_data": "INSERT INTO sensor_data (time ,sensor_id ,value) VALUES ($1, (SELECT id FROM sensors WHERE"
-    " uuid=$2 and sensor_sid=$3 and enabled), $4)",
+    # Inserts a batch of events in a single round trip and returns the (1-based) position of every event, that was not
+    # inserted, because its sensor is unknown or disabled, or because it is already in the database. The events are
+    # passed as one array per column.
+    # The database rejects rows without a sensor id (sensor_data.sensor_id is NOT NULL) and duplicates. A batch is a
+    # single transaction, so one rejected row would abort all of it. Therefore, the statement skips and reports these
+    # events instead.
+    "insert_data": """
+        WITH events AS (
+            SELECT data.idx, data.time, sensors.id AS sensor_id, data.value
+            FROM unnest($1::timestamptz[], $2::uuid[], $3::integer[], $4::numeric[])
+                WITH ORDINALITY AS data(time, uuid, sid, value, idx)
+            LEFT JOIN sensors ON sensors.uuid = data.uuid AND sensors.sensor_sid = data.sid AND sensors.enabled
+        ), inserted AS (
+            INSERT INTO sensor_data (time, sensor_id, value)
+            SELECT time, sensor_id, value FROM events WHERE sensor_id IS NOT NULL
+            ON CONFLICT DO NOTHING
+            RETURNING time, sensor_id
+        )
+        SELECT idx, sensor_id IS NULL AS is_unknown FROM (
+            SELECT
+                events.idx,
+                events.sensor_id,
+                inserted.sensor_id IS NOT NULL AS is_inserted,
+                row_number() OVER (PARTITION BY events.sensor_id, events.time ORDER BY events.idx) AS occurrence
+            FROM events
+            LEFT JOIN inserted ON inserted.sensor_id = events.sensor_id AND inserted.time = events.time
+        ) AS result
+        WHERE sensor_id IS NULL OR NOT is_inserted OR occurrence > 1
+        ORDER BY idx
+    """,
 }
+
+# The maximum number of events written to the database in a single round trip. The batches only fill up when there is a
+# backlog, e.g. when catching up after a reconnect. Otherwise, events are written as soon as they arrive.
+MAX_BATCH_SIZE = 1000
+
+# A row of the insert_data statement: (time, uuid, sid, value)
+DatabaseRow = tuple[datetime, UUID, int, "int | Decimal"]
 
 
 def load_secret(name: str, *args, **kwargs) -> str:
@@ -198,7 +233,7 @@ class DatabaseLogger:
                     await client.subscribe("sensors/#", qos=2)
                     async for message in client.messages:
                         # if message.topic.matches("sensors/+/+/+"):
-                        self.__logger.debug("MQTT message received: (%s).", message.payload.decode("utf-8"))
+                        self.__logger.debug("MQTT message received: (%s).", message.payload)
                         try:
                             event = json.loads(message.payload, parse_float=Decimal)
                             # TODO: validate event
@@ -253,7 +288,7 @@ class DatabaseLogger:
                     self.__logger.exception("Connection error. Retrying.")
 
     @staticmethod
-    def _parse_event(item: DataEventDict) -> tuple[datetime, UUID, int, int | Decimal]:
+    def _parse_event(item: DataEventDict) -> DatabaseRow:
         """
         Convert a Kraken data event to the parameters of the insert statement.
 
@@ -280,15 +315,94 @@ class DatabaseLogger:
         # str() makes sure, that a uuid, which is not a string, is rejected with a ValueError
         return timestamp, UUID(str(item["uuid"])), item.get("sid", 0), item["value"]
 
+    @staticmethod
+    async def _insert_rows(conn: asyncpg.Connection, rows: list[DatabaseRow]) -> dict[int, bool]:
+        """
+        Write rows to the database using a single round trip and a single transaction.
+
+        Parameters
+        ----------
+        conn: asyncpg.Connection
+            The database connection
+        rows: list of tuple of datetime, UUID, int and int or Decimal
+            The rows to be inserted into the database
+
+        Returns
+        -------
+        dict of int and bool
+            The indices of the rows, that were not inserted. The value is `True`, if the sensor is unknown or disabled,
+            and `False`, if the row is already in the database.
+        """
+        # The statement takes one array per column
+        skipped = await conn.fetch(POSTGRES_STMS["insert_data"], *zip(*rows))
+        return {record["idx"] - 1: record["is_unknown"] for record in skipped}  # The database starts counting at 1
+
+    async def _insert_events(self, conn: asyncpg.Connection, events: list[DataEventDict]) -> None:
+        """
+        Write a batch of events to the database using a single round trip. Malformed events, duplicates and events of
+        unknown or disabled sensors are dropped and logged.
+
+        Parameters
+        ----------
+        conn: asyncpg.Connection
+            The database connection
+        events: list of DataEventDict
+            The events to be inserted into the database
+        """
+        valid_events: list[DataEventDict] = []
+        rows: list[DatabaseRow] = []
+        for item in events:
+            try:
+                rows.append(self._parse_event(item))
+                valid_events.append(item)
+            except (KeyError, TypeError, ValueError):
+                self.__logger.warning("Invalid data received (%s). Dropping it.", item)
+        if not rows:
+            return
+
+        # The indices of the events, that were not inserted. True, if the sensor is unknown, False if it is a duplicate.
+        skipped: dict[int, bool] = {}
+        invalid: set[int] = set()
+        try:
+            skipped = await self._insert_rows(conn, rows)
+        except (
+            asyncpg.exceptions.DataError,
+            asyncpg.exceptions.IntegrityConstraintViolationError,
+        ):
+            # At least one of the rows was rejected, and the database has rolled back the whole batch. Insert the rows
+            # one by one to store the good ones and drop the bad ones.
+            for index, row in enumerate(rows):
+                try:
+                    for is_unknown in (await self._insert_rows(conn, [row])).values():
+                        skipped[index] = is_unknown
+                except (
+                    asyncpg.exceptions.DataError,
+                    asyncpg.exceptions.IntegrityConstraintViolationError,  # e.g. a value that is NULL
+                ):
+                    invalid.add(index)
+
+        for index, item in enumerate(valid_events):
+            if index in invalid:
+                self.__logger.warning("Invalid data received (%s). Dropping it.", item)
+            elif index not in skipped:
+                self.__logger.debug("Storing event: (%s).", item)
+            elif skipped[index]:
+                self.__logger.debug("Data of an unknown or disabled sensor received (%s). Dropping it.", item)
+            else:
+                self.__logger.warning("Duplicate data received (%s). Dropping it.", item)
+
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
     async def mqtt_consumer(
         self,
         input_queue: asyncio.Queue[DataEventDict],
         database_config: DatabaseParams,
         worker_name: str,
         reconnect_interval: float = 3,
+        max_batch_size: int = MAX_BATCH_SIZE,
     ) -> None:
         """
-        A database worker that inserts the data read from the MQTT broker into the SQL database.
+        A database worker that inserts the data read from the MQTT broker into the SQL database. If there is more than
+        one event waiting in the queue, the events are written in batches to speed up working off a backlog.
 
         Parameters
         ----------
@@ -300,8 +414,10 @@ class DatabaseLogger:
             A human-readable name for the worker used for logging.
         reconnect_interval: float
             Time in seconds between connection attempts.
+        max_batch_size: int
+            The maximum number of events written to the database in a single round trip.
         """
-        item: DataEventDict | None = None
+        batch: list[DataEventDict] = []
         previous_reconnect_attempt = asyncio.get_running_loop().time() - reconnect_interval
         while "not connected":
             # Wait for at least reconnect_interval before connecting again
@@ -327,34 +443,17 @@ class DatabaseLogger:
                         *database_config.host,
                     )
                     while "queue not done":
-                        if item is None:
+                        if not batch:
                             # only get new data if we have pushed everything to the DB
-                            item = await input_queue.get()
+                            batch.append(await input_queue.get())
+                            # Do not wait for more data, but take everything that is already there
+                            while len(batch) < max_batch_size and not input_queue.empty():
+                                batch.append(input_queue.get_nowait())
                         # TODO: catch asyncpg.exceptions.InvalidPasswordError
-                        try:
-                            timestamp, uuid, sid, value = self._parse_event(item)
-                        except (KeyError, TypeError, ValueError):
-                            self.__logger.warning("Invalid data received (%s). Dropping it.", item)
-                            # ignore invalid entries
-                            item = None  # Get a new event to publish
+                        await self._insert_events(conn, batch)
+                        for _ in batch:
                             input_queue.task_done()
-                            continue
-                        try:
-                            await conn.execute(POSTGRES_STMS["insert_data"], timestamp, uuid, sid, value)
-                        except (
-                            asyncpg.exceptions.NotNullViolationError,  # unknown sensors
-                            asyncpg.exceptions.UniqueViolationError,  # duplicate entries
-                        ):
-                            item = None  # Get a new event to publish
-                            input_queue.task_done()
-                        except asyncpg.exceptions.DataError:
-                            self.__logger.warning("Invalid data received (%s). Dropping it.", item)
-                            item = None  # Get a new event to publish
-                            input_queue.task_done()
-                        else:
-                            self.__logger.debug("Storing event: (%s).", item)
-                            item = None  # Get a new event to publish
-                            input_queue.task_done()
+                        batch.clear()  # Get new events to publish
             except (
                 asyncpg.exceptions.InterfaceError,
                 asyncpg.exceptions.CannotConnectNowError,  # DB is reconnecting
