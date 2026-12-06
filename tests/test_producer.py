@@ -10,6 +10,7 @@ from decimal import Decimal
 
 import aiomqtt
 import pytest
+from paho.mqtt.enums import MQTTErrorCode
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.reasoncodes import ReasonCode
 
@@ -151,6 +152,15 @@ def disconnect_code_error(reason: ReasonCode | int | None) -> aiomqtt.MqttError:
             reason, "Unexpected disconnection"
         )
     return exc_info.value
+
+
+def subscribe_error(code: ReasonCode | int | None) -> aiomqtt.MqttError:
+    """
+    Create the exception, that `aiomqtt.Client.subscribe()` raises, if paho-mqtt cannot send the request. paho-mqtt
+    returns an `MQTTErrorCode` (int), which is `MQTT_ERR_NO_CONN` (4), if the connection is gone. aiomqtt accepts any
+    code. A subscription rejected by the broker is not an error, its reason code is returned by `subscribe()`.
+    """
+    return aiomqtt.MqttCodeError(code, "Could not subscribe to topic")
 
 
 def create_config(hosts: str = "broker", identifier: str | None = None) -> MQTTParams:
@@ -359,11 +369,37 @@ def test_producer_does_not_log_short_delays(monkeypatch, caplog, sleep_delays):
             "Connection to MQTT server (broker:1883) lost. Reconnecting.",
             False,
         ],
-        # An error code of paho-mqtt, that is not raised from a disconnect, e.g. by a failed call of the client
+        # Raised by aiomqtt, if subscribing fails, because the connection is gone already. The other error codes of
+        # paho-mqtt are logged with its text as well.
         [
-            aiomqtt.MqttCodeError(7),
+            subscribe_error(MQTTErrorCode.MQTT_ERR_NO_CONN),
             logging.ERROR,
-            "Connection to MQTT server (broker:1883) lost. Reconnecting.",
+            "MQTT server (broker:1883) error: The client is not currently connected (code 4). Reconnecting.",
+            False,
+        ],
+        [
+            subscribe_error(MQTTErrorCode.MQTT_ERR_CONN_LOST),
+            logging.ERROR,
+            "MQTT server (broker:1883) error: The connection was lost (code 7). Reconnecting.",
+            False,
+        ],
+        [
+            subscribe_error(99),
+            logging.ERROR,
+            "MQTT server (broker:1883) error: Unknown error (code 99). Reconnecting.",
+            False,
+        ],
+        # aiomqtt accepts a ReasonCode or no code as well
+        [
+            subscribe_error(ReasonCode(PacketTypes.SUBACK, "Not authorized")),
+            logging.ERROR,
+            "MQTT server (broker:1883) error: Not authorized (code 135). Reconnecting.",
+            False,
+        ],
+        [
+            subscribe_error(None),
+            logging.ERROR,
+            "MQTT server (broker:1883) error: Unknown error. Reconnecting.",
             False,
         ],
         # Raised by aiomqtt if the broker rejects the connection. paho-mqtt converts the return code of the CONNACK
@@ -409,7 +445,6 @@ def test_producer_does_not_log_short_delays(monkeypatch, caplog, sleep_delays):
             "MQTT server (broker:1883) rejected the connection: Server unavailable (code 3). Retrying.",
             False,
         ],
-        [aiomqtt.MqttCodeError(None), logging.ERROR, "PAHO MQTT code error: None. Reconnecting.", False],
         # aiomqtt wraps the errors of the socket in an MqttError, that only has the message of the error
         [
             socket_error(ConnectionRefusedError(111, "Connection refused")),
