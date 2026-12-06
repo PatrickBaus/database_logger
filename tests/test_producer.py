@@ -10,6 +10,8 @@ from decimal import Decimal
 
 import aiomqtt
 import pytest
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.reasoncodes import ReasonCode
 
 from database_logger import DatabaseLogger
 from tests.helpers import TEST_TIMEOUT, run_until
@@ -120,6 +122,14 @@ def timeout_error() -> aiomqtt.MqttError:
         except TimeoutError:
             raise aiomqtt.MqttError("Operation timed out") from None
     return exc_info.value
+
+
+def connect_error(reason: str) -> aiomqtt.MqttError:
+    """
+    Create the exception, that `aiomqtt.Client` raises, if the broker rejects the connection. With the callback API of
+    paho-mqtt used by aiomqtt, the reason is a `ReasonCode` for all versions of the MQTT protocol.
+    """
+    return aiomqtt.exceptions.MqttConnectError(ReasonCode(PacketTypes.CONNACK, reason))
 
 
 def create_config(hosts: str = "broker", identifier: str | None = None) -> MQTTParams:
@@ -293,8 +303,49 @@ def test_producer_does_not_log_short_delays(monkeypatch, caplog, sleep_delays):
             "Connection to MQTT server (broker:1883) lost. Reconnecting.",
             False,
         ],
-        # Raised by aiomqtt if the broker rejects the connection, e.g. 5: Not authorised
-        [aiomqtt.exceptions.MqttConnectError(5), logging.ERROR, "PAHO MQTT code error: 5. Reconnecting.", False],
+        # Raised by aiomqtt if the broker rejects the connection. paho-mqtt converts the return code of the CONNACK
+        # packet of MQTT 3.1.1 (e.g. 4: bad user name or password) to the reason code of MQTT 5 (134).
+        [
+            connect_error("Bad user name or password"),
+            logging.ERROR,
+            "MQTT server (broker:1883) rejected the connection: Bad user name or password (code 134). "
+            "Check MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD. Retrying.",
+            False,
+        ],
+        [
+            connect_error("Not authorized"),
+            logging.ERROR,
+            "MQTT server (broker:1883) rejected the connection: Not authorized (code 135). "
+            "Check MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD. Retrying.",
+            False,
+        ],
+        # The credentials are not the reason for any other rejection
+        [
+            connect_error("Server unavailable"),
+            logging.ERROR,
+            "MQTT server (broker:1883) rejected the connection: Server unavailable (code 136). Retrying.",
+            False,
+        ],
+        [
+            connect_error("Client identifier not valid"),
+            logging.ERROR,
+            "MQTT server (broker:1883) rejected the connection: Client identifier not valid (code 133). Retrying.",
+            False,
+        ],
+        # aiomqtt accepts the return code of the CONNACK packet of MQTT 3.1.1 as well
+        [
+            aiomqtt.exceptions.MqttConnectError(5),
+            logging.ERROR,
+            "MQTT server (broker:1883) rejected the connection: Not authorized (code 5). "
+            "Check MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD. Retrying.",
+            False,
+        ],
+        [
+            aiomqtt.exceptions.MqttConnectError(3),
+            logging.ERROR,
+            "MQTT server (broker:1883) rejected the connection: Server unavailable (code 3). Retrying.",
+            False,
+        ],
         [aiomqtt.MqttCodeError(None), logging.ERROR, "PAHO MQTT code error: None. Reconnecting.", False],
         # aiomqtt wraps the errors of the socket in an MqttError, that only has the message of the error
         [
