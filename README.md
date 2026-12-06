@@ -5,9 +5,9 @@
 | Name                |    Stmts |     Miss |   Branch |   BrPart |   Cover |   Missing |
 |-------------------- | -------: | -------: | -------: | -------: | ------: | --------: |
 | database\_logger.py |      209 |      104 |       50 |        0 |     49% |178-184, 188, 212-288, 420-474, 485-530, 536-552, 559-565 |
-| **TOTAL**           |  **234** |  **104** |   **56** |    **0** | **54%** |           |
+| **TOTAL**           |  **233** |  **104** |   **56** |    **0** | **54%** |           |
 
-2 files skipped due to complete coverage.
+1 file skipped due to complete coverage.
 
 
 ## Setup coverage badge
