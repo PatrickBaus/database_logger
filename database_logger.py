@@ -450,6 +450,37 @@ class DatabaseLogger:
             else:
                 self.__logger.warning("Duplicate data received (%s). Dropping it.", item)
 
+    @staticmethod
+    async def _get_event(
+        input_queue: asyncio.Queue[DataEventDict], connection_lost: asyncio.Future[None]
+    ) -> list[DataEventDict]:
+        """
+        Wait for the next event, but stop waiting as soon as the connection to the database is lost. The loss of an idle
+        connection would otherwise go unnoticed until the next event arrives.
+
+        Parameters
+        ----------
+        input_queue: Queue of DataEventDict
+            The queue to get the event from.
+        connection_lost: Future
+            A future, that is done as soon as the connection to the database is lost.
+
+        Returns
+        -------
+        list of DataEventDict
+            The next event or an empty list, if the connection was lost before an event arrived.
+        """
+        get_event = asyncio.create_task(input_queue.get())
+        waiting: set[asyncio.Future] = {get_event, connection_lost}
+        try:
+            await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            return [get_event.result()] if get_event.done() else []
+        finally:
+            # Stop waiting, if the connection was lost or the consumer is shut down. This does not lose an event, that
+            # arrives at the same time. An event is only removed from the queue when get() returns, so it is either
+            # returned above or left in the queue. Cancelling a task, that is done, does nothing.
+            get_event.cancel()
+
     # pylint: disable=too-many-arguments,too-many-positional-arguments
     async def mqtt_consumer(
         self,
@@ -501,14 +532,18 @@ class DatabaseLogger:
                         worker_name,
                         *database_config.host,
                     )
+                    # asyncpg does not raise an error, if the connection is lost while there is no query running, but
+                    # it calls the termination listeners as soon as the connection is closed.
+                    connection_lost = asyncio.get_running_loop().create_future()
+                    conn.add_termination_listener(lambda _: connection_lost.set_result(None))
                     while "queue not done":
                         if not batch:
                             # only get new data if we have pushed everything to the DB
-                            batch.append(await input_queue.get())
+                            batch.extend(await self._get_event(input_queue, connection_lost))
                             # Do not wait for more data, but take everything that is already there
-                            while len(batch) < max_batch_size and not input_queue.empty():
+                            while batch and len(batch) < max_batch_size and not input_queue.empty():
                                 batch.append(input_queue.get_nowait())
-                        if conn.is_closed():
+                        if connection_lost.done() or conn.is_closed():
                             # The connection was lost while waiting for events. asyncpg does not raise an error then,
                             # but rejects the next query with an InterfaceError.
                             self.__logger.error(
