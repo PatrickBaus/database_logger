@@ -233,8 +233,7 @@ class DatabaseLogger:
                     await client.subscribe("sensors/#", qos=2)
                     async for message in client.messages:
                         # if message.topic.matches("sensors/+/+/+"):
-                        if self.__logger.isEnabledFor(logging.DEBUG):
-                            self.__logger.debug("MQTT message received: (%s).", message.payload.decode("utf-8"))
+                        self.__logger.debug("MQTT message received: (%s).", message.payload)
                         try:
                             event = json.loads(message.payload, parse_float=Decimal)
                             # TODO: validate event
