@@ -14,6 +14,7 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
 # Minimal Python from Alpine's repos (shared by all stages), pinned via apk's
 # fuzzy match ("~="): 3.14 -> any 3.14.x, 3.14.2 -> 3.14.2-rN only.
+# PYTHON_VERSION is bumped to the latest patch by the "Update Python version" workflow.
 # The venv symlinks to /usr/bin/python3, so every stage needs this same package.
 RUN apk --no-cache upgrade \
     && apk --no-cache add "python3~=${PYTHON_VERSION}"
