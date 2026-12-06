@@ -132,6 +132,23 @@ Changes the logging verbosity of the `Kraken logger`. The options are taken from
 [Python logging](https://docs.python.org/3/library/logging.html#levels) module and can be set `DEBUG`, `INFO`, `WARNING`,
 `ERROR`, `CRITICAL`. The default log level is `INFO`. For more details see [Logging](#LOGGING).
 
+# Catching up after a reconnect
+If an [`MQTT_CLIENT_ID`](#MQTT_CLIENT_ID) is set, the broker stores all messages while the `Kraken logger` is offline and
+delivers them when it reconnects. The logger writes such a backlog to the database in batches of up to 1000 events,
+so the time it takes to catch up is usually determined by the broker.
+
+## RabbitMQ
+The [RabbitMQ MQTT plugin](https://www.rabbitmq.com/docs/mqtt) limits the number of unacknowledged messages, that are
+sent to a client at a time. The default limit is `10`, which slows down the delivery of a backlog considerably, if
+there is any network latency between the broker and the logger. It is recommended to raise this limit in the
+`rabbitmq.conf`:
+
+```ini
+mqtt.prefetch = 1000
+```
+
+The setting is applied to new connections.
+
 # Logging
 The database logger, by default, only logs connection attempts and errors. Setting the log level to `DEBUG` will print all
 data events received and stored in the database. To keep the log file from quickly growing to enormous size it is
