@@ -152,7 +152,7 @@ class DatabaseLogger:
     def _calculate_timeout(last_reconnect_attempt: float, reconnect_interval: float) -> float:
         return max(0.0, reconnect_interval - (asyncio.get_running_loop().time() - last_reconnect_attempt))
 
-    # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+    # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches
     async def mqtt_producer(
         self,
         mqtt_config: MQTTParams,
@@ -242,6 +242,13 @@ class DatabaseLogger:
                         )
                     else:
                         self.__logger.exception("Connection error. Retrying.")
+                elif str(exc) == "Operation timed out":
+                    # Raised by aiomqtt if the broker does not answer in time, e.g. when connecting or subscribing
+                    self.__logger.warning(
+                        "Connection to MQTT server (%s:%i) timed out. Retrying.",
+                        hostname,
+                        port,
+                    )
                 else:
                     self.__logger.exception("Connection error. Retrying.")
 
