@@ -252,6 +252,34 @@ class DatabaseLogger:
                 else:
                     self.__logger.exception("Connection error. Retrying.")
 
+    @staticmethod
+    def _parse_event(item: DataEventDict) -> tuple[datetime, UUID, int, int | Decimal]:
+        """
+        Convert a Kraken data event to the parameters of the insert statement.
+
+        Parameters
+        ----------
+        item: DataEventDict
+            The event received from the MQTT broker
+
+        Returns
+        -------
+        tuple of datetime, UUID, int and int or Decimal
+            The timestamp, sensor uuid, sensor sid and value
+
+        Raises
+        ------
+        KeyError, TypeError, ValueError
+            If the event is malformed.
+        """
+        try:
+            timestamp = datetime.fromtimestamp(float(item["timestamp"]), timezone.utc)
+        except (OverflowError, OSError):
+            # If there is a conversion error, we will use the current timestamp instead
+            timestamp = datetime.now(timezone.utc)
+        # str() makes sure, that a uuid, which is not a string, is rejected with a ValueError
+        return timestamp, UUID(str(item["uuid"])), item.get("sid", 0), item["value"]
+
     async def mqtt_consumer(
         self,
         input_queue: asyncio.Queue[DataEventDict],
@@ -304,13 +332,8 @@ class DatabaseLogger:
                             item = await input_queue.get()
                         # TODO: catch asyncpg.exceptions.InvalidPasswordError
                         try:
-                            timestamp = datetime.fromtimestamp(float(item["timestamp"]), timezone.utc)
-                        except (OverflowError, OSError):
-                            # If there is a conversion error, we will use the current timestamp instead
-                            timestamp = datetime.now(timezone.utc)
-                        try:
-                            uuid, sid, value = UUID(item["uuid"]), item.get("sid", 0), item["value"]
-                        except (KeyError, ValueError):
+                            timestamp, uuid, sid, value = self._parse_event(item)
+                        except (KeyError, TypeError, ValueError):
                             self.__logger.warning("Invalid data received (%s). Dropping it.", item)
                             # ignore invalid entries
                             item = None  # Get a new event to publish
