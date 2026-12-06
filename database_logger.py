@@ -165,7 +165,7 @@ def load_secret(name: str, *args, **kwargs) -> str:
     except UndefinedValueError:
         pass
     else:
-        if not path:
+        if not path.strip():  # A path of blanks is a setting left empty, not the name of a file
             raise SecretFileError(f"{name}_FILE: The path is empty.")
         try:
             with open(path, newline=None, mode="r", encoding="utf-8") as secret_file:

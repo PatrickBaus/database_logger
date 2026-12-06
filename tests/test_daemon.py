@@ -447,12 +447,13 @@ def test_run_with_secret_file_failing_to_be_read(name, error, reason, environmen
 @pytest.mark.parametrize(
     "name", ["MQTT_CLIENT_USER_FILE", "MQTT_CLIENT_PASSWORD_FILE", "DATABASE_USER_FILE", "DATABASE_PASSWORD_FILE"]
 )
-def test_run_with_empty_secret_file_setting(name, environment, caplog):
+@pytest.mark.parametrize("path", ["", "  "])
+def test_run_with_empty_secret_file_setting(name, path, environment, caplog):
     """
     Test that the logger reports a setting for a secrets file, that is set, but does not name a file, and does not
     start. The secret is not read from the environment variable in its place.
     """
-    environment.setenv(name, "")
+    environment.setenv(name, path)
     workers = Workers(environment)
 
     assert asyncio.run(main()) == 1
