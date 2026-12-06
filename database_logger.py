@@ -382,16 +382,13 @@ class DatabaseLogger:
                 ):
                     invalid.add(index)
 
-        is_debug = self.__logger.isEnabledFor(logging.DEBUG)
         for index, item in enumerate(valid_events):
             if index in invalid:
                 self.__logger.warning("Invalid data received (%s). Dropping it.", item)
             elif index not in skipped:
-                if is_debug:
-                    self.__logger.debug("Storing event: (%s).", item)
+                self.__logger.debug("Storing event: (%s).", item)
             elif skipped[index]:
-                if is_debug:
-                    self.__logger.debug("Data of an unknown or disabled sensor received (%s). Dropping it.", item)
+                self.__logger.debug("Data of an unknown or disabled sensor received (%s). Dropping it.", item)
             else:
                 self.__logger.warning("Duplicate data received (%s). Dropping it.", item)
 
