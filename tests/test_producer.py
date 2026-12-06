@@ -109,6 +109,19 @@ def socket_error(error: OSError) -> aiomqtt.MqttError:
     return exc_info.value
 
 
+def timeout_error() -> aiomqtt.MqttError:
+    """
+    Create the exception, that `aiomqtt.Client` raises, if the broker does not answer in time. aiomqtt replaces the
+    `TimeoutError` of asyncio with an `MqttError`, that has the `TimeoutError` as its (suppressed) context.
+    """
+    with pytest.raises(aiomqtt.MqttError) as exc_info:
+        try:
+            raise TimeoutError
+        except TimeoutError:
+            raise aiomqtt.MqttError("Operation timed out") from None
+    return exc_info.value
+
+
 def create_config(hosts: str = "broker", identifier: str | None = None) -> MQTTParams:
     """Create the MQTT configuration like `DatabaseLogger.run()` does."""
     return MQTTParams.model_validate(
@@ -297,14 +310,35 @@ def test_producer_does_not_log_short_delays(monkeypatch, caplog, sleep_delays):
             "Connection refused by MQTT server (broker:1883). Retrying.",
             False,
         ],
+        # Any other error of the socket is an expected condition of the network as well and logged without a traceback
         [
             socket_error(OSError(113, "No route to host")),
-            logging.ERROR,
-            "Connection error. Retrying.",
-            True,
+            logging.WARNING,
+            "Connection to MQTT server (broker:1883) failed: [Errno 113] No route to host. Retrying.",
+            False,
+        ],
+        [
+            socket_error(OSError(101, "Network is unreachable")),
+            logging.WARNING,
+            "Connection to MQTT server (broker:1883) failed: [Errno 101] Network is unreachable. Retrying.",
+            False,
+        ],
+        # The hostname of the broker cannot be resolved
+        [
+            socket_error(socket.gaierror(-2, "Name or service not known")),
+            logging.WARNING,
+            "Connection to MQTT server (broker:1883) failed: [Errno -2] Name or service not known. Retrying.",
+            False,
         ],
         [
             aiomqtt.MqttError("Operation timed out"),
+            logging.WARNING,
+            "Connection to MQTT server (broker:1883) timed out. Retrying.",
+            False,
+        ],
+        # The timeout of aiomqtt has a `TimeoutError` as its context, which is an `OSError` as well
+        [
+            timeout_error(),
             logging.WARNING,
             "Connection to MQTT server (broker:1883) timed out. Retrying.",
             False,
