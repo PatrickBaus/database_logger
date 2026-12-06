@@ -40,7 +40,11 @@ from uuid import UUID
 import aiomqtt
 import asyncpg
 from decouple import UndefinedValueError, config
-from paho.mqtt.client import convert_connack_rc_to_reason_code, convert_disconnect_error_code_to_reason_code
+from paho.mqtt.client import (
+    convert_connack_rc_to_reason_code,
+    convert_disconnect_error_code_to_reason_code,
+    error_string,
+)
 from paho.mqtt.enums import ConnackCode, MQTTErrorCode
 from paho.mqtt.reasoncodes import ReasonCode
 from pydantic import ValidationError
@@ -302,22 +306,18 @@ class DatabaseLogger:
                     " Check MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD." if is_login_error else "",
                 )
             except aiomqtt.MqttCodeError as exc:
-                # The paho mqtt error codes can be found here:
-                # https://github.com/eclipse/paho.mqtt.python/blob/master/src/paho/mqtt/reasoncodes.py
-                # and here (bottom):
-                # https://github.com/sbtinstruments/aiomqtt/blob/main/aiomqtt/exceptions.py
-                reason_code = exc.rc
-                if reason_code == 7:
-                    self.__logger.error(
-                        "Connection to MQTT server (%s:%i) lost. Reconnecting.",
-                        hostname,
-                        port,
-                    )
+                # A call of the client failed, which is client.subscribe() here: a lost connection is raised as an
+                # MqttError (see below) and a subscription rejected by the broker is not raised at all. paho-mqtt
+                # reports an MQTTErrorCode (int), e.g. 4 (MQTT_ERR_NO_CONN), if the connection is gone when subscribing.
+                # aiomqtt accepts a ReasonCode or None as well.
+                code = exc.rc
+                if isinstance(code, ReasonCode):
+                    error = f"{code.getName()} (code {code.value})"
+                elif code is None:
+                    error = "Unknown error"
                 else:
-                    self.__logger.error(
-                        "PAHO MQTT code error: %s. Reconnecting.",
-                        reason_code,
-                    )
+                    error = f"{error_string(code).rstrip('.')} (code {int(code)})"
+                self.__logger.error("MQTT server (%s:%i) error: %s. Reconnecting.", hostname, port, error)
             except aiomqtt.MqttError as exc:
                 # aiomqtt converts the OSError raised when opening the socket to an MqttError (raise ... from None),
                 # which only has the message of the OSError. The OSError itself is still available as its context.
