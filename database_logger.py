@@ -40,6 +40,7 @@ from uuid import UUID
 import aiomqtt
 import asyncpg
 from decouple import UndefinedValueError, config
+from pydantic import ValidationError
 
 from _version import __version__
 from typedefs import DatabaseParams, MQTTParams
@@ -80,6 +81,22 @@ POSTGRES_STMS = {
 # The maximum number of events written to the database in a single round trip. The batches only fill up when there is a
 # backlog, e.g. when catching up after a reconnect. Otherwise, events are written as soon as they arrive.
 MAX_BATCH_SIZE = 1000
+
+# The environment variables of the settings, that are validated. Used to report the settings, that are not valid.
+SETTING_NAMES = {
+    "MQTTParams": {
+        "hosts": "MQTT_HOST",
+        "identifier": "MQTT_CLIENT_ID",
+        "username": "MQTT_CLIENT_USER",
+        "password": "MQTT_CLIENT_PASSWORD",
+    },
+    "DatabaseParams": {
+        "host": "DATABASE_HOST",
+        "username": "DATABASE_USER",
+        "password": "DATABASE_PASSWORD",
+        "database": "DATABASE_NAME",
+    },
+}
 
 # A row of the insert_data statement: (time, uuid, sid, value)
 DatabaseRow = tuple[datetime, UUID, int, "int | Decimal"]
@@ -508,6 +525,15 @@ class DatabaseLogger:
             )
         except UndefinedValueError as exc:
             self.__logger.error("Environment variable undefined: %s", exc)
+            return
+        except ValidationError as exc:
+            # Do not log the exception itself, because it contains the value of the setting, which might be a secret.
+            for error in exc.errors(include_url=False, include_context=False, include_input=False):
+                self.__logger.error(
+                    "Environment variable invalid: %s: %s",
+                    SETTING_NAMES[exc.title][str(error["loc"][0])],
+                    error["msg"].removeprefix("Value error, "),
+                )
             return
 
         if mqtt_config.identifier is None:

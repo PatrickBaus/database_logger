@@ -173,6 +173,92 @@ def test_run_without_required_setting(name, environment, caplog):
     assert caplog.records[3].getMessage().startswith(f"Environment variable undefined: {name} not found.")
 
 
+@pytest.mark.parametrize(
+    ["name", "value", "reason"],
+    [
+        ["MQTT_HOST", "", "'' is not a valid hostname or list of hostnames."],
+        ["MQTT_HOST", "broker1,bro^ker2", "'broker1,bro^ker2' is not a valid hostname or list of hostnames."],
+        ["MQTT_HOST", "broker:65536", "'broker:65536' is not a valid hostname or list of hostnames."],
+        ["DATABASE_HOST", "", "'' is not a valid hostname."],
+        ["DATABASE_HOST", "database1,database2", "'database1,database2' is not a valid hostname."],
+    ],
+)
+def test_run_with_invalid_setting(name, value, reason, environment, caplog):
+    """
+    Test that the logger reports a setting, that is not valid, the same way as a missing one and does not start.
+    """
+    environment.setenv(name, value)
+    workers = Workers(environment)
+
+    asyncio.run(main())
+
+    assert not workers.producers
+    assert not workers.consumers
+    assert get_log(caplog)[3:] == [(logging.ERROR, f"Environment variable invalid: {name}: {reason}")]
+    assert caplog.records[3].exc_info is None
+
+
+@pytest.mark.parametrize(
+    ["name", "is_secret"],
+    [
+        ["MQTT_CLIENT_ID", False],
+        ["MQTT_CLIENT_USER", True],
+        ["MQTT_CLIENT_PASSWORD", True],
+        ["DATABASE_USER", True],
+        ["DATABASE_PASSWORD", True],
+        ["DATABASE_NAME", False],
+    ],
+)
+def test_run_reports_every_invalid_setting(name, is_secret, environment, caplog):
+    """
+    Test that every setting, that is validated, is reported by the name of its environment variable, if it is not
+    valid. The environment only contains strings, so the value of the setting is replaced by a number here. The value
+    must not be logged, because it might be a secret.
+    """
+    invalid_value = 1234567890
+
+    def fake_setting(setting, *args, **kwargs):
+        return invalid_value if setting == name else real_settings[is_secret](setting, *args, **kwargs)
+
+    real_settings = {False: database_logger.config, True: database_logger.load_secret}
+    environment.setattr(database_logger, "load_secret" if is_secret else "config", fake_setting)
+    workers = Workers(environment)
+
+    asyncio.run(main())
+
+    assert not workers.producers
+    assert not workers.consumers
+    assert get_log(caplog)[3:] == [
+        (logging.ERROR, f"Environment variable invalid: {name}: Input should be a valid string")
+    ]
+    assert str(invalid_value) not in caplog.text
+
+
+def test_run_reports_all_invalid_settings(environment, caplog):
+    """
+    Test that each setting is reported on its own line, if several settings of the same service are not valid.
+    """
+    environment.setattr(database_logger, "load_secret", lambda *args, **kwargs: 1234567890)
+    workers = Workers(environment)
+
+    asyncio.run(main())
+
+    assert not workers.producers
+    assert get_log(caplog)[3:] == [
+        (logging.ERROR, "Environment variable invalid: MQTT_CLIENT_USER: Input should be a valid string"),
+        (logging.ERROR, "Environment variable invalid: MQTT_CLIENT_PASSWORD: Input should be a valid string"),
+    ]
+
+
+def test_every_validated_setting_has_a_name():
+    """
+    Test that the logger knows the environment variable of every setting, that is validated.
+    """
+    assert {model: set(fields) for model, fields in database_logger.SETTING_NAMES.items()} == {
+        model.__name__: set(model.model_fields) for model in (MQTTParams, DatabaseParams)
+    }
+
+
 @pytest.mark.parametrize("stop_signal", [signal.SIGHUP, signal.SIGTERM, signal.SIGINT])
 def test_signal_shuts_down_logger(stop_signal, environment, caplog):
     """
