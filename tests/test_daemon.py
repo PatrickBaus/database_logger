@@ -3,6 +3,7 @@ Tests for starting and stopping the database logger.
 """
 
 import asyncio
+import errno
 import logging
 import os
 import runpy
@@ -371,6 +372,79 @@ def test_run_with_unreadable_secret_file(name, create_secret_file, environment, 
     assert caplog.records[3].exc_info is None
     assert "my secret" not in caplog.text
     assert "0xff" not in caplog.text
+
+
+class BrokenSecretFile:
+    """
+    Replaces a secrets file, that can be opened, but fails with the given error as soon as it is read.
+    """
+
+    def __init__(self, error: OSError):
+        self.__error = error
+
+    def __call__(self, *_args, **_kwargs):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc_info):
+        return False
+
+    def read(self):
+        """Fail to read the secret."""
+        raise self.__error
+
+
+@pytest.mark.parametrize(
+    "name", ["MQTT_CLIENT_USER_FILE", "MQTT_CLIENT_PASSWORD_FILE", "DATABASE_USER_FILE", "DATABASE_PASSWORD_FILE"]
+)
+@pytest.mark.parametrize(
+    ["error", "reason"],
+    [
+        [OSError(errno.EIO, "Input/output error"), "Input/output error"],
+        [OSError(errno.ESTALE, "Stale file handle"), "Stale file handle"],
+        [OSError("read failed"), "read failed"],
+        [OSError(), "OSError"],
+        [TimeoutError(), "TimeoutError"],
+    ],
+)
+def test_run_with_secret_file_failing_to_be_read(name, error, reason, environment, caplog):
+    """
+    Test that the logger reports the configured path and a reason, if a secrets file can be opened, but reading it
+    fails. Such an error does neither know the name of the file nor does it always come with a description.
+    """
+    secret_file = "/run/secrets/my_secret_file"
+    environment.setenv(name, secret_file)
+    environment.setattr(database_logger, "open", BrokenSecretFile(error), raising=False)
+    workers = Workers(environment)
+
+    assert asyncio.run(main()) == 1
+
+    assert not workers.producers
+    assert not workers.consumers
+    assert get_log(caplog)[3:] == [
+        (logging.ERROR, f"Environment variable invalid: {name}: Cannot read '{secret_file}': {reason}.")
+    ]
+    assert caplog.records[3].exc_info is None
+
+
+@pytest.mark.parametrize(
+    "name", ["MQTT_CLIENT_USER_FILE", "MQTT_CLIENT_PASSWORD_FILE", "DATABASE_USER_FILE", "DATABASE_PASSWORD_FILE"]
+)
+def test_run_with_empty_secret_file_setting(name, environment, caplog):
+    """
+    Test that the logger reports a setting for a secrets file, that is set, but does not name a file, and does not
+    start. The secret is not read from the environment variable in its place.
+    """
+    environment.setenv(name, "")
+    workers = Workers(environment)
+
+    assert asyncio.run(main()) == 1
+
+    assert not workers.producers
+    assert not workers.consumers
+    assert get_log(caplog)[3:] == [(logging.ERROR, f"Environment variable invalid: {name}: The path is empty.")]
 
 
 def test_every_validated_setting_has_a_name():

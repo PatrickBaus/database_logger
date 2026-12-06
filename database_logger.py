@@ -129,7 +129,8 @@ def load_secret(name: str, *args, **kwargs) -> str:
     Raises
     ------
     SecretFileError
-        If the secrets file cannot be read. The message names the env variable, the file, and the reason.
+        If the path of the secrets file is empty or the file cannot be read. The message names the env variable, the
+        file, and the reason.
     """
     # Remove the default return value for testing against the secrets file, we will put it back later.
     if "default" in kwargs:
@@ -139,17 +140,22 @@ def load_secret(name: str, *args, **kwargs) -> str:
         has_default = False
         default_value = None
     try:
-        with open(
-            config(f"{name}_FILE", *args, **kwargs), newline=None, mode="r", encoding="utf-8"
-        ) as secret_file:  # pylint: disable=unspecified-encoding
-            return secret_file.read().rstrip("\n")
+        path = config(f"{name}_FILE", *args, **kwargs)
     except UndefinedValueError:
         pass
-    except OSError as exc:
-        raise SecretFileError(f"{name}_FILE: Cannot read '{exc.filename}': {exc.strerror}.") from None
-    except UnicodeDecodeError:
-        # Do not report the exception itself, because it contains a part of the secret.
-        raise SecretFileError(f"{name}_FILE: '{secret_file.name}' is not a valid UTF-8 text file.") from None
+    else:
+        if not path:
+            raise SecretFileError(f"{name}_FILE: The path is empty.")
+        try:
+            with open(path, newline=None, mode="r", encoding="utf-8") as secret_file:
+                return secret_file.read().rstrip("\n")
+        except OSError as exc:
+            # An error raised while reading the file knows neither the file nor, in some cases, a description.
+            reason = exc.strerror or str(exc) or type(exc).__name__
+            raise SecretFileError(f"{name}_FILE: Cannot read '{path}': {reason}.") from None
+        except UnicodeDecodeError:
+            # Do not report the exception itself, because it contains a part of the secret.
+            raise SecretFileError(f"{name}_FILE: '{path}' is not a valid UTF-8 text file.") from None
 
     if has_default:
         kwargs["default"] = default_value
