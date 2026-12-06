@@ -61,6 +61,10 @@ This variable defines the hostname of the [PostgreSQL](https://www.postgresql.or
 
 If no port is specified, the default port `5432` is used.
 
+Do not put credentials into this variable (e.g. `user:password@hostname` or a `postgres://` URL). They belong in
+`DATABASE_USER` and `DATABASE_PASSWORD` or their `_FILE` variants. If the value is not valid, the log
+only says so when the logger starts. The value itself is never shown, to keep a misplaced password out of the log.
+
 ### `DATABASE_USER`
 The username used for authentication to the database. This user should have minimal access privileges. The privileges
 required are `SELECT` and `INSERT` on table `sensor_data` and `SELECT` on table `sensors`. Using
@@ -122,6 +126,11 @@ to a cluster. The hosts are cycled through until a connection is successful. The
 
 If a list of hostnames is given, the hosts must be separated by commas. Each host can have a different port or use the
 default port. If no port is specified, the default port `1883` is used.
+
+Do not put credentials into this variable (e.g. `user:password@hostname` or an `mqtt://` URL). They belong in
+`MQTT_CLIENT_USER` and `MQTT_CLIENT_PASSWORD` or their `_FILE` variants. If a host is not valid, the log
+only says which host of the list it is when the logger starts. The host itself is never shown, to keep a misplaced
+password out of the log.
 
 ### `MQTT_CLIENT_ID`
 If the [MQTT](https://en.wikipedia.org/wiki/MQTT) broker supports persistent sessions an `MQTT_CLIENT_ID` can be set to
