@@ -1,0 +1,89 @@
+name: Update requirements
+
+on:
+  # Right after the version ranges changed on the default branch, e.g. when a Dependabot pull request was merged.
+  # The pull request this workflow opens only changes requirements.txt, so it does not trigger itself.
+  push:
+    branches:
+      - master
+    paths:
+      - pyproject.toml
+  # Daily, for new releases within the existing ranges.
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+# The branch is pushed and the pull request is opened with a token of the patrickbaus-bot GitHub App, so that the
+# pull request runs the CI. Pull requests opened with GITHUB_TOKEN do not trigger workflows. The workflow's own
+# GITHUB_TOKEN therefore only needs to read the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: update-requirements
+  cancel-in-progress: false
+
+jobs:
+  update-requirements:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --group lock
+
+      # Dependabot only updates the version ranges in pyproject.toml. This moves the hash-pinned
+      # requirements.txt to the newest versions those ranges allow.
+      - name: Regenerate requirements.txt
+        id: lock
+        run: |
+          scripts/update-requirements.sh --upgrade
+          if git diff --quiet -- requirements.txt; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "requirements.txt is up to date." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            # A branch name that is unique per content, so an open pull request for the same result is reused.
+            echo "digest=$(sha256sum requirements.txt | cut -c1-12)" >> "$GITHUB_OUTPUT"
+            {
+              echo '```diff'
+              git diff --unified=0 -- requirements.txt | grep -E '^[+-][A-Za-z0-9]' || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Create a token of the GitHub App
+        if: steps.lock.outputs.changed == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          # Only what the pull request needs, not everything the app may do
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Create pull request
+        if: steps.lock.outputs.changed == 'true'
+        uses: Quantum-Electronic-Devices/create-pull-request@53004b9edc072770eb55f66e37d81eb8850b96ee # v1.0.1
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          branch: chore/update-requirements/${{ steps.lock.outputs.digest }}
+          title: "[pip] Update the hash-pinned requirements"
+          body: |
+            Regenerates `requirements.txt` with the newest versions the ranges in `pyproject.toml` allow
+            (`scripts/update-requirements.sh --upgrade`).
+
+            _Opened automatically by the "Update requirements" workflow._
+          labels: dependencies, python

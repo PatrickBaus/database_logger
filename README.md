@@ -175,6 +175,23 @@ services:
 This example uses the default `jason-file` logger and limits the size of the logs to three files of at most 10 MB in
 size. The three files will be rotated when full.
 
+## Dependencies
+Version ranges are declared in `pyproject.toml`. The Docker image and the CI install the exact, hash-checked versions
+listed in `requirements.txt`, so a build cannot pick up a package file that was not reviewed.
+
+`requirements.txt` is kept up to date automatically: the "Update requirements" workflow regenerates the file with the
+newest versions `pyproject.toml` allows and opens a pull request when something changed. It runs whenever
+`pyproject.toml` changes on the default branch (for example after a Dependabot pull request was merged), once a day
+for new releases within the existing ranges, and on demand from the Actions tab.
+
+After changing the dependencies in `pyproject.toml` yourself, regenerate the file in the same pull request with
+[uv](https://docs.astral.sh/uv/):
+
+```bash
+python -m pip install --group lock
+scripts/update-requirements.sh
+```
+
 ## Versioning
 I use [SemVer](http://semver.org/) for versioning. For the versions available, see the
 [tags on this repository](https://github.com/PatrickBaus/database_logger/tags).

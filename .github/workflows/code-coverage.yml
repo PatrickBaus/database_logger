@@ -38,11 +38,16 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+      # The logger is not installed as a package, so install the dependencies like the CI/CD pipeline does. The tests
+      # run against the files of the checkout.
       - name: Install dependencies for testing
         run: |
           python3 -m pip install --upgrade pip  # --group needs pip 25.1
-          python3 -m pip install --group test --group version .
+          python3 -m pip install --require-hashes -r requirements.txt
+          python3 -m pip install --group test --group version
       # The logger is not installed as a package, so write _version.py explicitly
       - name: Write _version.py
         run: python3 -m setuptools_scm --force-write-version-files

@@ -39,24 +39,19 @@ RUN if [ "$TARGETPLATFORM" = "linux/arm/v6" ] || [ "$TARGETPLATFORM" = "linux/ar
 # the builder's system pip via `pip --python`, so the venv never contains pip.
 RUN python3 -m venv --without-pip $VIRTUAL_ENV
 
-# Install the runtime dependencies first, so this layer stays cached as long as the
-# project metadata does not change. The dependencies are declared in pyproject.toml.
-# The project contains no Python modules (`py-modules = []`), so installing it only
-# installs its dependencies. There is no git metadata here for setuptools-scm, and the
-# version of this metadata-only package does not matter, so it gets a fixed placeholder.
-# Using the real version here would rebuild this layer for every commit. README.md
-# is left out on purpose: setuptools only warns that the description is missing, and
-# editing the README does not invalidate this layer. The project is installed from
-# outside of WORK_DIR to keep the build artefacts out of the application folder.
-# `pip check` fails the build if the installed packages are inconsistent.
-COPY pyproject.toml /tmp/project/
+# Install the runtime dependencies first, so this layer stays cached as long as
+# requirements.txt does not change. They come from the hash-pinned requirements.txt,
+# so a build installs exactly the reviewed files. On 32-bit ARM asyncpg is compiled
+# from its sdist, which is hash-checked as well. `pip check` fails the build if the
+# installed packages are inconsistent.
+COPY requirements.txt ${WORK_DIR}/
+WORKDIR ${WORK_DIR}
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
-    SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 pip --python $VIRTUAL_ENV/bin/python install /tmp/project \
+    pip --python $VIRTUAL_ENV/bin/python install --require-hashes -r requirements.txt \
     && pip --python $VIRTUAL_ENV/bin/python check
 
 # Application code
 COPY . ${WORK_DIR}
-WORKDIR ${WORK_DIR}
 
 # The version of the logger, e.g. 1.5.0 or 1.5.1.dev3. The CI/CD pipeline derives it from the git tags with
 # setuptools-scm. The build context contains no git metadata, so it is passed as a build argument.
