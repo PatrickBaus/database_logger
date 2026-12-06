@@ -132,6 +132,27 @@ def connect_error(reason: str) -> aiomqtt.MqttError:
     return aiomqtt.exceptions.MqttConnectError(ReasonCode(PacketTypes.CONNACK, reason))
 
 
+def disconnect_error(reason: str = "Unspecified error") -> aiomqtt.MqttError:
+    """
+    Create the exception, that `aiomqtt.Client.messages` raises, if the connection is lost while waiting for a message.
+    aiomqtt raises an `MqttError` from the `MqttCodeError` created, when paho-mqtt reports the disconnect. With the
+    callback API of paho-mqtt used by aiomqtt, its reason is a `ReasonCode` for all versions of the MQTT protocol. A
+    connection closed or reset is an "Unspecified error" (128), paho-mqtt does not tell why the connection is gone.
+    """
+    return disconnect_code_error(ReasonCode(PacketTypes.DISCONNECT, reason))
+
+
+def disconnect_code_error(reason: ReasonCode | int | None) -> aiomqtt.MqttError:
+    """
+    Create the exception raised by `aiomqtt.Client.messages` for a lost connection with any code accepted by aiomqtt.
+    """
+    with pytest.raises(aiomqtt.MqttError) as exc_info:
+        raise aiomqtt.MqttError("Disconnected during message iteration") from aiomqtt.MqttCodeError(
+            reason, "Unexpected disconnection"
+        )
+    return exc_info.value
+
+
 def create_config(hosts: str = "broker", identifier: str | None = None) -> MQTTParams:
     """Create the MQTT configuration like `DatabaseLogger.run()` does."""
     return MQTTParams.model_validate(
@@ -248,7 +269,7 @@ def test_producer_cycles_through_hosts(monkeypatch, caplog, sleep_delays):
     """
     broker = FakeBroker(
         Session(connect_error=socket_error(ConnectionRefusedError(111, "Connection refused"))),
-        Session(payloads=(VALID_PAYLOAD,), error=aiomqtt.MqttCodeError(7)),
+        Session(payloads=(VALID_PAYLOAD,), error=disconnect_error()),
         Session(connect_error=socket_error(ConnectionRefusedError(111, "Connection refused"))),
     )
 
@@ -297,6 +318,48 @@ def test_producer_does_not_log_short_delays(monkeypatch, caplog, sleep_delays):
 @pytest.mark.parametrize(
     ["error", "level", "message", "has_traceback"],
     [
+        # Raised by aiomqtt, if the connection is lost while waiting for messages. The broker was stopped or it closed
+        # the connection, the connection was reset: paho-mqtt reports all of them as an unspecified error (128).
+        [
+            disconnect_error(),
+            logging.ERROR,
+            "Connection to MQTT server (broker:1883) lost. Reconnecting.",
+            False,
+        ],
+        # The broker did not answer the ping of the client
+        [
+            disconnect_error("Keep alive timeout"),
+            logging.ERROR,
+            "Connection to MQTT server (broker:1883) lost: Keep alive timeout. Reconnecting.",
+            False,
+        ],
+        # Sent by a broker using MQTT 5
+        [
+            disconnect_error("Server shutting down"),
+            logging.ERROR,
+            "Connection to MQTT server (broker:1883) lost: Server shutting down. Reconnecting.",
+            False,
+        ],
+        # aiomqtt accepts the error codes of paho-mqtt as well (7: MQTT_ERR_CONN_LOST, 16: MQTT_ERR_KEEPALIVE)
+        [
+            disconnect_code_error(7),
+            logging.ERROR,
+            "Connection to MQTT server (broker:1883) lost. Reconnecting.",
+            False,
+        ],
+        [
+            disconnect_code_error(16),
+            logging.ERROR,
+            "Connection to MQTT server (broker:1883) lost: Keep alive timeout. Reconnecting.",
+            False,
+        ],
+        [
+            disconnect_code_error(None),
+            logging.ERROR,
+            "Connection to MQTT server (broker:1883) lost. Reconnecting.",
+            False,
+        ],
+        # An error code of paho-mqtt, that is not raised from a disconnect, e.g. by a failed call of the client
         [
             aiomqtt.MqttCodeError(7),
             logging.ERROR,
@@ -394,6 +457,7 @@ def test_producer_does_not_log_short_delays(monkeypatch, caplog, sleep_delays):
             "Connection to MQTT server (broker:1883) timed out. Retrying.",
             False,
         ],
+        # Any other error is not expected
         [
             aiomqtt.MqttError("Disconnected during message iteration"),
             logging.ERROR,
@@ -476,7 +540,7 @@ def test_producer_disconnects_when_cancelled(monkeypatch):
     Test that the connection to the broker is closed, if the producer is cancelled by the shutdown of the logger, or if
     there was an error.
     """
-    broker = FakeBroker(Session(error=aiomqtt.MqttCodeError(7)))
+    broker = FakeBroker(Session(error=disconnect_error()))
     connected = []
     monkeypatch.setattr(aiomqtt, "Client", broker.connect)
 

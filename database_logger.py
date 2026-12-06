@@ -40,8 +40,8 @@ from uuid import UUID
 import aiomqtt
 import asyncpg
 from decouple import UndefinedValueError, config
-from paho.mqtt.client import convert_connack_rc_to_reason_code
-from paho.mqtt.enums import ConnackCode
+from paho.mqtt.client import convert_connack_rc_to_reason_code, convert_disconnect_error_code_to_reason_code
+from paho.mqtt.enums import ConnackCode, MQTTErrorCode
 from paho.mqtt.reasoncodes import ReasonCode
 from pydantic import ValidationError
 
@@ -321,7 +321,26 @@ class DatabaseLogger:
             except aiomqtt.MqttError as exc:
                 # aiomqtt converts the OSError raised when opening the socket to an MqttError (raise ... from None),
                 # which only has the message of the OSError. The OSError itself is still available as its context.
-                if isinstance(exc.__context__, ConnectionRefusedError):
+                if isinstance(exc.__cause__, aiomqtt.MqttCodeError):
+                    # The connection was lost while waiting for messages. aiomqtt raises an MqttError from the
+                    # MqttCodeError, that has the reason of the disconnect. As above, paho-mqtt reports it as a
+                    # ReasonCode, aiomqtt accepts the error code of paho-mqtt (int) as well.
+                    code = exc.__cause__.rc
+                    reason = (
+                        code
+                        if isinstance(code, ReasonCode)
+                        else convert_disconnect_error_code_to_reason_code(cast(MQTTErrorCode, code))
+                    )
+                    # paho-mqtt does not tell why the connection is gone (closed, reset or stopped broker), only that
+                    # it is. This is an "Unspecified error". Any other reason (e.g. "Keep alive timeout") is logged.
+                    is_unspecified = reason.getName() == "Unspecified error"
+                    self.__logger.error(
+                        "Connection to MQTT server (%s:%i) lost%s. Reconnecting.",
+                        hostname,
+                        port,
+                        "" if is_unspecified else f": {reason.getName()}",
+                    )
+                elif isinstance(exc.__context__, ConnectionRefusedError):
                     self.__logger.warning(
                         "Connection refused by MQTT server (%s:%i). Retrying.",
                         hostname,
