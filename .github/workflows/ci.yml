@@ -61,9 +61,11 @@ jobs:
       run: |
         python3 -m setuptools_scm --force-write-version-files
 
-    - name: Run tests
+    # --cov measures the coverage, and fails the tests if it is below `fail_under` in pyproject.toml. Some branches may
+    # depend on the Python version, so this is checked for every version, not only by the workflow "Code Coverage".
+    - name: Run tests with coverage
       run: |
-        pytest --exitfirst --verbose --failed-first
+        pytest --cov --exitfirst --verbose --failed-first
 
     - name: Run isort
       # --check-only bails out on error but does not fix it

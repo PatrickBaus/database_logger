@@ -12,26 +12,50 @@ import asyncpg
 import pytest
 
 from database_logger import POSTGRES_STMS, DatabaseLogger
+from tests.helpers import run_until
+from typedefs import DatabaseParams
 
 SENSOR_UUID = "a9d2a6b5-5b0c-4b5e-9d3c-0b7a7c1c2d3e"
+# The configuration of the database like `DatabaseLogger.run()` creates it
+DATABASE_CONFIG = DatabaseParams.model_validate(
+    {"host": "database:5433", "username": "user", "password": "secret", "database": "sensors"}
+)
 
 
-class FakeConnection:  # pylint: disable=too-few-public-methods
+class FakeConnection:
     """
-    A stand-in for the asyncpg connection, that records the rows written. It rejects rows with a `None` value,
-    reports rows, that it has already seen, as duplicates and only knows the sensor with the uuid `SENSOR_UUID`.
+    A stand-in for the asyncpg connection, that records the rows written. It rejects rows with a `None` value or a value
+    that is not a number, reports rows, that it has already seen, as duplicates and only knows the sensor with the uuid
+    `SENSOR_UUID`.
+
+    Parameters
+    ----------
+    error: Exception, optional
+        Raised instead of storing the rows, e.g. to simulate a connection, that is lost.
     """
 
-    def __init__(self):
-        self.batches = []
-        self.stored = set()
+    def __init__(self, error: Exception | None = None):
+        self.batches: list[list[tuple]] = []
+        self.stored: set[tuple] = set()
+        self.closed = False
+        self.__error = error
+
+    async def close(self):
+        """Close the connection."""
+        self.closed = True
 
     async def fetch(self, statement, times, uuids, sids, values):
         """Store a batch of rows or reject all of them. Returns the rows, that were skipped, like the database."""
         assert statement == POSTGRES_STMS["insert_data"]
+        assert not self.closed
+        if self.__error is not None:
+            raise self.__error
         rows = list(zip(times, uuids, sids, values))
         if any(value is None for value in values):
             raise asyncpg.exceptions.NotNullViolationError("null value")
+        if any(not isinstance(value, (int, Decimal)) for value in values):
+            # Raised by asyncpg, if a value cannot be converted to the type of the column
+            raise asyncpg.exceptions.DataError("invalid input for query argument $4")
         self.batches.append(rows)
         skipped = []
         for index, (time, uuid, sid, _) in enumerate(rows, start=1):
@@ -118,6 +142,20 @@ def test_insert_events_falls_back_to_single_rows(caplog):
     assert [record.getMessage() for record in caplog.records] == [f"Invalid data received ({events[1]}). Dropping it."]
 
 
+def test_insert_events_falls_back_to_single_rows_on_invalid_values(caplog):
+    """
+    Test that the good rows are stored and the bad row is logged, if a value cannot be converted to a number.
+    """
+    conn = FakeConnection()
+    events = [create_event(0), create_event(1, value="warm"), create_event(2)]
+
+    # pylint: disable-next=protected-access
+    asyncio.run(DatabaseLogger()._insert_events(conn, events))
+
+    assert conn.batches == [[create_row(0)], [create_row(2)]]
+    assert [record.getMessage() for record in caplog.records] == [f"Invalid data received ({events[1]}). Dropping it."]
+
+
 def test_insert_events_logs_duplicates(caplog):
     """
     Test that the events, which are reported as duplicates by the database, are logged.
@@ -170,3 +208,259 @@ def test_insert_events_logs_unknown_sensors(caplog):
         asyncio.run(DatabaseLogger()._insert_events(conn, events[1:]))
 
     assert not caplog.records
+
+
+class FakeDatabase:  # pylint: disable=too-few-public-methods
+    """
+    A stand-in for the database server. Each connection attempt gets the next outcome, which is either a connection or
+    an error to be raised.
+    """
+
+    def __init__(self, *outcomes: FakeConnection | Exception):
+        self.__outcomes = list(outcomes)
+        self.attempts: list[dict] = []
+
+    async def connect(self, **kwargs) -> FakeConnection:
+        """Replaces `asyncpg.connect()`."""
+        self.attempts.append(kwargs)
+        outcome = self.__outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def run_consumer(monkeypatch, database: FakeDatabase, events: list, **kwargs) -> None:
+    """
+    Run the consumer until it has worked off all events, then cancel it.
+    """
+    monkeypatch.setattr(asyncpg, "connect", database.connect)
+
+    async def scenario() -> None:
+        queue: asyncio.Queue = asyncio.Queue()
+        for event in events:
+            queue.put_nowait(event)
+        # Reconnect without delay by default to keep the tests fast
+        consumer = DatabaseLogger().mqtt_consumer(
+            queue, DATABASE_CONFIG, "worker 0", **{"reconnect_interval": 0} | kwargs
+        )
+        await run_until(consumer, queue.join())
+
+    asyncio.run(scenario())
+
+
+def get_log(caplog) -> list[tuple[int, str]]:
+    """Get the log level and the message of everything logged by the logger."""
+    return [(record.levelno, record.getMessage()) for record in caplog.records if record.name == "database_logger"]
+
+
+def test_consumer_writes_backlog_as_batch(monkeypatch, caplog):
+    """
+    Test that the consumer connects to the database and writes all events, that are waiting, in a single round trip.
+    """
+    conn = FakeConnection()
+    database = FakeDatabase(conn)
+
+    with caplog.at_level(logging.INFO):
+        run_consumer(monkeypatch, database, [create_event(i) for i in range(10)])
+
+    assert database.attempts == [
+        {"user": "user", "password": "secret", "database": "sensors", "host": "database", "port": 5433}
+    ]
+    assert conn.batches == [[create_row(i) for i in range(10)]]
+    assert get_log(caplog) == [
+        (logging.INFO, "Connecting consumer (worker 0) to database at 'database:5433'."),
+        (logging.INFO, "Successfully connected consumer (worker 0) to database at 'database:5433'."),
+    ]
+
+
+def test_consumer_limits_batch_size(monkeypatch):
+    """
+    Test that a backlog, that is larger than the maximum batch size, is split up.
+    """
+    conn = FakeConnection()
+
+    run_consumer(monkeypatch, FakeDatabase(conn), [create_event(i) for i in range(5)], max_batch_size=2)
+
+    assert conn.batches == [[create_row(0), create_row(1)], [create_row(2), create_row(3)], [create_row(4)]]
+
+
+def test_consumer_writes_events_as_they_arrive(monkeypatch):
+    """
+    Test that the consumer does not wait for a batch to fill up, but writes an event as soon as it arrives.
+    """
+    conn = FakeConnection()
+    monkeypatch.setattr(asyncpg, "connect", FakeDatabase(conn).connect)
+
+    async def scenario() -> None:
+        queue: asyncio.Queue = asyncio.Queue()
+
+        async def publish_events():
+            for index in range(3):
+                queue.put_nowait(create_event(index))
+                await queue.join()  # The event must be stored without any other event being published
+
+        await run_until(DatabaseLogger().mqtt_consumer(queue, DATABASE_CONFIG, "worker 0"), publish_events())
+
+    asyncio.run(scenario())
+
+    assert conn.batches == [[create_row(0)], [create_row(1)], [create_row(2)]]
+
+
+def test_consumer_closes_connection_when_cancelled(monkeypatch):
+    """
+    Test that the connection to the database is closed, if the consumer is cancelled by the shutdown of the logger.
+    """
+    conn = FakeConnection()
+
+    run_consumer(monkeypatch, FakeDatabase(conn), [create_event(0)])
+
+    assert conn.closed
+
+
+@pytest.mark.parametrize(
+    ["error", "message"],
+    [
+        [
+            asyncpg.exceptions.CannotConnectNowError("the database system is starting up"),
+            "Database connection (database:5433) error: the database system is starting up. Retrying.",
+        ],
+        [
+            asyncpg.exceptions.InvalidPasswordError('password authentication failed for user "user"'),
+            'Database connection (database:5433) error: password authentication failed for user "user". Retrying.',
+        ],
+        [
+            asyncpg.exceptions.InterfaceError("connection is closed"),
+            "Database connection (database:5433) error: connection is closed. Retrying.",
+        ],
+        [
+            asyncpg.exceptions.InternalClientError("unexpected message"),
+            "Database connection (database:5433) error: unexpected message. Retrying.",
+        ],
+        [
+            ConnectionRefusedError(111, "Connect call failed"),
+            "Connection refused by database host (database:5433). Retrying.",
+        ],
+        [
+            ConnectionResetError(104, "Connection reset by peer"),
+            "Connection refused by database host (database:5433). Retrying.",
+        ],
+        [
+            OSError(113, "No route to host"),
+            "Socket error while connecting to database (database:5433): [Errno 113] No route to host. Retrying.",
+        ],
+        [
+            TimeoutError("timed out"),
+            "Socket error while connecting to database (database:5433): timed out. Retrying.",
+        ],
+    ],
+)
+def test_consumer_retries_to_connect(error, message, monkeypatch, caplog):
+    """
+    Test that the consumer logs the error and tries again, if it cannot connect to the database.
+    """
+    conn = FakeConnection()
+    database = FakeDatabase(error, conn)
+
+    run_consumer(monkeypatch, database, [create_event(0)])
+
+    assert len(database.attempts) == 2
+    assert conn.batches == [[create_row(0)]]
+    assert get_log(caplog) == [(logging.ERROR, message)]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncpg.exceptions.InterfaceError("connection is closed"),
+        asyncpg.exceptions.ConnectionDoesNotExistError("connection was closed in the middle of operation"),
+        asyncpg.exceptions.AdminShutdownError("terminating connection due to administrator command"),
+        ConnectionResetError(104, "Connection reset by peer"),
+        OSError(110, "Connection timed out"),
+    ],
+)
+def test_consumer_keeps_events_when_connection_is_lost(error, monkeypatch, caplog):
+    """
+    Test that the events are neither lost nor acknowledged, if the connection is lost while they are written. They must
+    be written again using the next connection.
+    """
+    broken_conn = FakeConnection(error=error)
+    conn = FakeConnection()
+    database = FakeDatabase(broken_conn, conn)
+
+    run_consumer(monkeypatch, database, [create_event(i) for i in range(3)])
+
+    assert broken_conn.closed
+    assert not broken_conn.batches
+    assert conn.batches == [[create_row(i) for i in range(3)]]
+    assert [record.levelno for record in caplog.records] == [logging.ERROR]
+
+
+def test_consumer_delays_reconnect(monkeypatch, caplog, sleep_delays):
+    """
+    Test that the consumer waits for the reconnect interval before it tries to connect again.
+    """
+    conn = FakeConnection()
+    database = FakeDatabase(ConnectionRefusedError(), ConnectionRefusedError(), conn)
+
+    with caplog.at_level(logging.INFO):
+        run_consumer(monkeypatch, database, [create_event(0)], reconnect_interval=3)
+
+    assert conn.batches == [[create_row(0)]]
+    # The first connection attempt is made immediately, the others after the reconnect interval
+    assert sleep_delays[0] == 0
+    assert sleep_delays[1:] == pytest.approx([3, 3], abs=0.5)
+    assert get_log(caplog) == [
+        (logging.INFO, "Connecting consumer (worker 0) to database at 'database:5433'."),
+        (logging.ERROR, "Connection refused by database host (database:5433). Retrying."),
+        (logging.INFO, "Delaying reconnect of 'worker 0' by 3 s."),
+        (logging.INFO, "Connecting consumer (worker 0) to database at 'database:5433'."),
+        (logging.ERROR, "Connection refused by database host (database:5433). Retrying."),
+        (logging.INFO, "Delaying reconnect of 'worker 0' by 3 s."),
+        (logging.INFO, "Connecting consumer (worker 0) to database at 'database:5433'."),
+        (logging.INFO, "Successfully connected consumer (worker 0) to database at 'database:5433'."),
+    ]
+
+
+def test_consumer_does_not_log_short_delays(monkeypatch, caplog, sleep_delays):
+    """
+    Test that a delay of less than half a second is not logged, because it would be shown as a delay of 0 s.
+    """
+    conn = FakeConnection()
+
+    with caplog.at_level(logging.INFO):
+        run_consumer(
+            monkeypatch, FakeDatabase(ConnectionRefusedError(), conn), [create_event(0)], reconnect_interval=0.4
+        )
+
+    assert sleep_delays[1:] == pytest.approx([0.4], abs=0.2)
+    assert not [message for _, message in get_log(caplog) if message.startswith("Delaying")]
+
+
+def test_database_connector(monkeypatch):
+    """
+    Test that the context manager connects to the database and closes the connection, even if there is an error.
+    """
+    connections = [FakeConnection(), FakeConnection()]
+    database = FakeDatabase(*connections)
+    monkeypatch.setattr(asyncpg, "connect", database.connect)
+
+    async def scenario() -> None:
+        connector = DatabaseLogger().database_connector
+        async with connector("database", 5432, "user", "secret", "sensors", timeout=10) as conn:
+            assert conn is connections[0]
+            assert not conn.closed
+        with pytest.raises(RuntimeError):
+            async with connector("database", 5432, "user", "secret", "sensors"):
+                raise RuntimeError("test")
+
+    asyncio.run(scenario())
+
+    assert database.attempts[0] == {
+        "user": "user",
+        "password": "secret",
+        "database": "sensors",
+        "host": "database",
+        "port": 5432,
+        "timeout": 10,
+    }
+    assert [conn.closed for conn in connections] == [True, True]

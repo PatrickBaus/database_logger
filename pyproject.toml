@@ -62,14 +62,13 @@ source = ["."]
 omit = ["tests/*", "_version.py"]
 
 [tool.coverage.report]
-# No fail_under yet: the connection handling in database_logger.py is not covered by tests
+# Every line and every branch must be covered by a test, `pytest --cov` fails otherwise
+fail_under = 100
 show_missing = true
 skip_covered = true
 exclude_also = [
     # Only evaluated by the type checker
     "if TYPE_CHECKING:",
-    # The entry point of the logger. Its parts are tested separately.
-    'if __name__ == "__main__":',
 ]
 
 [tool.pytest.ini_options]
