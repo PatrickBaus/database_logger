@@ -54,10 +54,13 @@ jobs:
         python3 -m pip install --upgrade pip  # --group needs pip 25.1
         python3 -m pip install --group test --group dev .
 
+    # The logger is not installed as a package, so write _version.py explicitly. The version does not matter for
+    # the tests, so the shallow checkout is enough. setuptools-scm then uses a development version.
+    - name: Write _version.py
+      run: |
+        python3 -m setuptools_scm --force-write-version-files
+
     - name: Run tests
-      env:
-        # Set for a release only. tests/test_version.py then compares the git tag with the version in _version.py.
-        GIT_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
       run: |
         pytest --exitfirst --verbose --failed-first
 
@@ -86,6 +89,8 @@ jobs:
 
   smoke-test:
     name: Run smoke test
+    needs:
+      - prepare
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -94,14 +99,6 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-
-    # The version is kept in _version.py. The logger prints it when it starts.
-    - name: Determine the version
-      id: version
-      run: |
-        version="$(python3 -c 'from _version import __version__; print(__version__)')"
-        echo "Kraken logger version: ${version}"
-        echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
     - name: Setup Docker buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -114,6 +111,9 @@ jobs:
         context: .
         load: true
         tags: database_logger:smoke-test
+        # The same version as in the build job, so that it can reuse the layers
+        build-args: |
+          VERSION=${{ needs.prepare.outputs.version }}
         cache-from: type=gha,scope=linux_amd64
         cache-to: type=gha,scope=linux_amd64,mode=max,ignore-error=true
 
@@ -130,7 +130,7 @@ jobs:
 
     - name: Smoke Test
       env:
-        VERSION: ${{ steps.version.outputs.version }}
+        VERSION: ${{ needs.prepare.outputs.version }}
       run: |
         # shellcheck disable=SC2016 # expanded by the inner bash
         timeout 30s bash -c 'until docker logs database_logger 2>&1 | grep -qF "Starting Kraken logger v${VERSION}..."; do sleep 2; done'
@@ -158,6 +158,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Checkout source repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # setuptools-scm derives the version from the git tags, so fetch the full history with all tags
+          fetch-depth: 0
+
+      - name: Set up python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      # The version from the git tag, e.g. 1.5.0, or a development version like 1.5.1.dev3 for the commits after it
+      - name: Determine the version
+        id: version
+        run: |
+          python3 -m pip install --upgrade pip  # --group needs pip 25.1
+          python3 -m pip install --group version
+          version="$(python3 -m setuptools_scm)"
+          echo "Kraken logger version: ${version}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
       - name: Convert repository name to lowercase
         id: set-variables
         run: |
@@ -184,6 +206,7 @@ jobs:
       meta-json: ${{ steps.meta.outputs.json }}
       meta-labels: ${{ steps.meta.outputs.labels }}
       meta-version: ${{ steps.meta.outputs.version }}
+      version: ${{ steps.version.outputs.version }}
 
   # Pull requests build every platform without pushing, so that e.g. a Python bump is
   # tested on ARM before it is merged.
@@ -253,6 +276,8 @@ jobs:
           sbom: true
           outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=${{ needs.prepare.outputs.push }}
           labels: ${{ needs.prepare.outputs.meta-labels }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
           # One cache per platform. linux/amd64 reuses the layers built by the smoke-test job,
           # the ARM platforms keep their (slow to build) layers for the next run.
           cache-from: type=gha,scope=${{ steps.platform.outputs.value }}

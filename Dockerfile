@@ -42,19 +42,26 @@ RUN python3 -m venv --without-pip $VIRTUAL_ENV
 # Install the runtime dependencies first, so this layer stays cached as long as the
 # project metadata does not change. The dependencies are declared in pyproject.toml.
 # The project contains no Python modules (`py-modules = []`), so installing it only
-# installs its dependencies. The build needs _version.py for the version. README.md
+# installs its dependencies. There is no git metadata here for setuptools-scm, and the
+# version of this metadata-only package does not matter, so it gets a fixed placeholder.
+# Using the real version here would rebuild this layer for every commit. README.md
 # is left out on purpose: setuptools only warns that the description is missing, and
 # editing the README does not invalidate this layer. The project is installed from
 # outside of WORK_DIR to keep the build artefacts out of the application folder.
 # `pip check` fails the build if the installed packages are inconsistent.
-COPY pyproject.toml _version.py /tmp/project/
+COPY pyproject.toml /tmp/project/
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
-    pip --python $VIRTUAL_ENV/bin/python install /tmp/project \
+    SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 pip --python $VIRTUAL_ENV/bin/python install /tmp/project \
     && pip --python $VIRTUAL_ENV/bin/python check
 
 # Application code
 COPY . ${WORK_DIR}
 WORKDIR ${WORK_DIR}
+
+# The version of the logger, e.g. 1.5.0 or 1.5.1.dev3. The CI/CD pipeline derives it from the git tags with
+# setuptools-scm. The build context contains no git metadata, so it is passed as a build argument.
+ARG VERSION=unknown
+RUN printf '__version__ = "%s"\n' "${VERSION}" > _version.py
 
 # ============================================
 # Stage 2: Test stage

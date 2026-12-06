@@ -42,7 +42,10 @@ jobs:
       - name: Install dependencies for testing
         run: |
           python3 -m pip install --upgrade pip  # --group needs pip 25.1
-          python3 -m pip install --group test .
+          python3 -m pip install --group test --group version .
+      # The logger is not installed as a package, so write _version.py explicitly
+      - name: Write _version.py
+        run: python3 -m setuptools_scm --force-write-version-files
       # This creates the file .coverage. The settings (branch coverage, relative paths, source, omitted files) are in the
       # [tool.coverage] sections of pyproject.toml
       - name: Run tests with coverage

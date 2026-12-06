@@ -179,6 +179,16 @@ size. The three files will be rotated when full.
 I use [SemVer](http://semver.org/) for versioning. For the versions available, see the
 [tags on this repository](https://github.com/PatrickBaus/database_logger/tags).
 
+The version is not stored in the source code. It is taken from the git tag by
+[setuptools-scm](https://setuptools-scm.readthedocs.io/). To release a new version, push a new tag, e.g. `1.5.0`. The
+Docker image built from it reports version 1.5.0. Commits after a tag get a development version like `1.5.1.dev3`.
+
+When running the `Kraken logger` from a git checkout, write `_version.py` first:
+```bash
+python3 -m pip install --group version
+python3 -m setuptools_scm --force-write-version-files
+```
+
 ## Documentation
 I use the [Numpydoc](https://numpydoc.readthedocs.io/en/latest/format.html) style for documentation.
 
