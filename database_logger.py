@@ -101,6 +101,10 @@ SETTING_NAMES = {
 DatabaseRow = tuple[datetime, UUID, int, "int | Decimal"]
 
 
+class SecretFileError(Exception):
+    """Raised, if the file, that a setting ending with '_FILE' points to, cannot be read."""
+
+
 def load_secret(name: str, *args, **kwargs) -> str:
     """
     Loads a sensitive parameter either from the environment variable or Docker secret file. See
@@ -117,6 +121,11 @@ def load_secret(name: str, *args, **kwargs) -> str:
     -------
     str:
         The secret read either from the environment or secrets file.
+
+    Raises
+    ------
+    SecretFileError
+        If the secrets file cannot be read. The message names the env variable, the file, and the reason.
     """
     # Remove the default return value for testing against the secrets file, we will put it back later.
     if "default" in kwargs:
@@ -132,6 +141,11 @@ def load_secret(name: str, *args, **kwargs) -> str:
             return secret_file.read().rstrip("\n")
     except UndefinedValueError:
         pass
+    except OSError as exc:
+        raise SecretFileError(f"{name}_FILE: Cannot read '{exc.filename}': {exc.strerror}.") from None
+    except UnicodeDecodeError:
+        # Do not report the exception itself, because it contains a part of the secret.
+        raise SecretFileError(f"{name}_FILE: '{secret_file.name}' is not a valid UTF-8 text file.") from None
 
     if has_default:
         kwargs["default"] = default_value
@@ -529,6 +543,9 @@ class DatabaseLogger:
             )
         except UndefinedValueError as exc:
             self.__logger.error("Environment variable undefined: %s", exc)
+            return
+        except SecretFileError as exc:
+            self.__logger.error("Environment variable invalid: %s", exc)
             return
         except ValidationError as exc:
             # Do not log the exception itself, because it contains the value of the setting, which might be a secret.
