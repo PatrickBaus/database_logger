@@ -507,11 +507,19 @@ class DatabaseLogger:
                     *database_config.host,
                 )
             except OSError as exc:  # Raised while connecting, but also while writing to an established connection
-                self.__logger.error(
-                    "Socket error on the connection to the database (%s:%i): %s. Retrying.",
-                    *database_config.host,
-                    exc,
-                )
+                if isinstance(exc, TimeoutError):
+                    # asyncpg raises a TimeoutError without a message, if the host does not answer in time, either
+                    # while connecting or while running a query. It is an OSError, but there is no reason to report.
+                    self.__logger.error(
+                        "Connection to database host (%s:%i) timed out. Retrying.",
+                        *database_config.host,
+                    )
+                else:
+                    self.__logger.error(
+                        "Socket error on the connection to the database (%s:%i): %s. Retrying.",
+                        *database_config.host,
+                        exc,
+                    )
 
     async def run(self, number_of_publishers: int = 5) -> int:
         """
