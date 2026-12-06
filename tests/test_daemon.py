@@ -174,14 +174,27 @@ def test_run_without_required_setting(name, environment, caplog):
     assert caplog.records[3].getMessage().startswith(f"Environment variable undefined: {name} not found.")
 
 
+INVALID_HOST = "is not a valid hostname or hostname:port. It is not shown, because it might contain a password."
+MQTT_CREDENTIALS = "Credentials belong in MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD."
+DATABASE_CREDENTIALS = "Credentials belong in DATABASE_USER and DATABASE_PASSWORD."
+
+
 @pytest.mark.parametrize(
     ["name", "value", "reason"],
     [
-        ["MQTT_HOST", "", "'' is not a valid hostname or list of hostnames."],
-        ["MQTT_HOST", "broker1,bro^ker2", "'broker1,bro^ker2' is not a valid hostname or list of hostnames."],
-        ["MQTT_HOST", "broker:65536", "'broker:65536' is not a valid hostname or list of hostnames."],
-        ["DATABASE_HOST", "", "'' is not a valid hostname."],
-        ["DATABASE_HOST", "database1,database2", "'database1,database2' is not a valid hostname."],
+        ["MQTT_HOST", "", "The host is empty."],
+        ["MQTT_HOST", "broker1,", "Host 2 of the list is empty."],
+        ["MQTT_HOST", "my_broker", f"The host {INVALID_HOST} {MQTT_CREDENTIALS}"],
+        ["MQTT_HOST", "broker1, -broker2,broker3", f"Host 2 of the list {INVALID_HOST} {MQTT_CREDENTIALS}"],
+        ["MQTT_HOST", ":1883", f"The host {INVALID_HOST} {MQTT_CREDENTIALS}"],
+        ["MQTT_HOST", "broker1,bro^ker2", f"Host 2 of the list {INVALID_HOST} {MQTT_CREDENTIALS}"],
+        ["MQTT_HOST", "broker:65536", f"The host {INVALID_HOST} {MQTT_CREDENTIALS}"],
+        ["MQTT_HOST", "broker1:1883,broker2:99999", f"Host 2 of the list {INVALID_HOST} {MQTT_CREDENTIALS}"],
+        ["DATABASE_HOST", "", "The host is empty."],
+        ["DATABASE_HOST", "data_base", f"The host {INVALID_HOST} {DATABASE_CREDENTIALS}"],
+        ["DATABASE_HOST", "database:99999", f"The host {INVALID_HOST} {DATABASE_CREDENTIALS}"],
+        ["DATABASE_HOST", "database:", f"The host {INVALID_HOST} {DATABASE_CREDENTIALS}"],
+        ["DATABASE_HOST", "database1,database2", f"The host {INVALID_HOST} {DATABASE_CREDENTIALS}"],
     ],
 )
 def test_run_with_invalid_setting(name, value, reason, environment, caplog):
@@ -197,6 +210,63 @@ def test_run_with_invalid_setting(name, value, reason, environment, caplog):
     assert not workers.consumers
     assert get_log(caplog)[3:] == [(logging.ERROR, f"Environment variable invalid: {name}: {reason}")]
     assert caplog.records[3].exc_info is None
+
+
+@pytest.mark.parametrize(
+    ["name", "value"],
+    [
+        ["MQTT_HOST", "kraken:{secret}@broker:1883"],
+        ["MQTT_HOST", "mqtt://kraken:{secret}@broker"],
+        ["MQTT_HOST", "{secret}@broker"],
+        ["MQTT_HOST", "kraken:{secret}"],
+        ["MQTT_HOST", "kraken:{secret}:1883"],
+        ["MQTT_HOST", "broker:{secret}"],
+        ["MQTT_HOST", "broker:1883:{secret}"],
+        ["MQTT_HOST", "broker1,kraken:{secret}@broker2:1883"],
+        ["MQTT_HOST", "broker1, kraken:{secret}"],
+        ["MQTT_HOST", "kraken:{secret}@broker1,broker2"],
+        ["MQTT_HOST", "kraken:{secret}@broker1,kraken:{secret}@broker2"],
+        ["MQTT_HOST", "broker?password={secret}"],
+        ["MQTT_HOST", "broker:1883/{secret}"],
+        ["MQTT_HOST", "broker {secret}"],
+        ["MQTT_HOST", "{secret}:99999"],
+        ["MQTT_HOST", "broker1,_{secret}"],
+        ["DATABASE_HOST", "postgres://kraken:{secret}@database:5432/sensors"],
+        ["DATABASE_HOST", "postgresql://database/sensors?user=kraken&password={secret}"],
+        ["DATABASE_HOST", "kraken:{secret}@database"],
+        ["DATABASE_HOST", "{secret}@database"],
+        ["DATABASE_HOST", "kraken:{secret}"],
+        ["DATABASE_HOST", "database:{secret}"],
+        ["DATABASE_HOST", "database:5432:{secret}"],
+        ["DATABASE_HOST", "host=database password={secret}"],
+        ["DATABASE_HOST", "database,{secret}"],
+        ["DATABASE_HOST", "{secret}:99999"],
+        ["DATABASE_HOST", "_{secret}"],
+    ],
+)
+# The first passwords only have characters, that are allowed in a hostname or a port. The comma splits the list of MQTT
+# hosts.
+@pytest.mark.parametrize(
+    "secret", ["hunter2", "1234567", "s3cr3t-key.w0rd_", "p@ss:w0rd/#1", "hunt3r,w1dget", "päss wörd"]
+)
+def test_run_does_not_log_credentials_in_host_setting(name, value, secret, environment, caplog):
+    """
+    Test that a password, that was put into the host setting, e.g. as a URL, is not written to the log.
+    """
+    environment.setenv(name, value.format(secret=secret))
+    workers = Workers(environment)
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(main())
+
+    assert not workers.producers
+    assert not workers.consumers
+    assert [level for level, _ in get_log(caplog)[3:]] == [logging.ERROR]
+    assert get_log(caplog)[3][1].startswith(f"Environment variable invalid: {name}: ")
+    assert caplog.records[3].exc_info is None
+    # A password with a comma is cut in two, when the list of MQTT hosts is split
+    for part in [secret, *secret.split(",")]:
+        assert part not in caplog.text
 
 
 @pytest.mark.parametrize(

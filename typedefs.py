@@ -16,6 +16,45 @@ HOSTNAME_REGEX = (
 )
 
 
+def parse_host(host: str, default_port: int, description: str, credential_settings: str) -> tuple[str, int]:
+    """
+    Parse a hostname:port string. The error raised for an invalid host ends up in the log, so it must not contain a
+    secret, that was put into the host setting by mistake, e.g. as user:password@hostname. An invalid host is therefore
+    never quoted, not even in parts.
+
+    Parameters
+    ----------
+    host: str
+        A single hostname:port string.
+    default_port: int
+        The port used if there is no port or port number 0.
+    description: str
+        The name of the host used in the error message. It is the first word of a sentence.
+    credential_settings: str
+        The names of the settings, that are meant for the username and the password.
+
+    Returns
+    -------
+    tuple of str and int
+        The hostname and the port.
+
+    Raises
+    ------
+    ValueError
+        If the host is not a valid hostname with an optional port. The message does not contain a secret.
+    """
+    match = re.search(HOSTNAME_REGEX, host)
+    if match is not None:
+        return match.group(1), int(match.group(2)) if match.group(2) and not match.group(2) == "0" else default_port
+
+    if not host:
+        raise ValueError(f"{description} is empty.")
+    raise ValueError(
+        f"{description} is not a valid hostname or hostname:port. It is not shown, because it might contain a"
+        f" password. Credentials belong in {credential_settings}."
+    )
+
+
 class MQTTParams(BaseModel):
     """
     Parameters used to connect to the MQTT broker.
@@ -55,15 +94,14 @@ class MQTTParams(BaseModel):
         """
         hosts = value.split(",")
         result = []
-        for host in hosts:
-            host = host.strip()
-            match = re.search(HOSTNAME_REGEX, host)
-            if match is None:
-                raise ValueError(f"'{value}' is not a valid hostname or list of hostnames.")
+        for index, host in enumerate(hosts, start=1):
             result.append(
-                (
-                    match.group(1),
-                    int(match.group(2)) if match.group(2) and not match.group(2) == "0" else 1883,
+                parse_host(
+                    host.strip(),
+                    default_port=1883,
+                    # Only report the host, that is wrong, not the whole list
+                    description="The host" if len(hosts) == 1 else f"Host {index} of the list",
+                    credential_settings="MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD",
                 )
             )
         return result
@@ -105,10 +143,9 @@ class DatabaseParams(BaseModel):
         list of tuple of str and int
             A list of (hostname, port) tuples.
         """
-        match = re.search(HOSTNAME_REGEX, value)
-        if match is None:
-            raise ValueError(f"'{value}' is not a valid hostname.")
-        return (
-            match.group(1),
-            int(match.group(2)) if match.group(2) and not match.group(2) == "0" else 5432,
+        return parse_host(
+            value,
+            default_port=5432,
+            description="The host",
+            credential_settings="DATABASE_USER and DATABASE_PASSWORD",
         )
