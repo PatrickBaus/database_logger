@@ -150,7 +150,8 @@ mqtt.prefetch = 1000
 The setting is applied to new connections.
 
 # Logging
-The database logger, by default, only logs connection attempts and errors. Setting the log level to `DEBUG` will print all
+The database logger, by default, only logs connection attempts and errors. Events, that are dropped, because they
+are malformed or already stored in the database, are logged as warnings. Setting the log level to `DEBUG` will print all
 data events received and stored in the database. To keep the log file from quickly growing to enormous size it is
 recommended to limit its size in the `docker-compose.yml` file.
 

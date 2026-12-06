@@ -15,26 +15,29 @@ from database_logger import POSTGRES_STMS, DatabaseLogger
 SENSOR_UUID = "a9d2a6b5-5b0c-4b5e-9d3c-0b7a7c1c2d3e"
 
 
-class FakeConnection:
-    """A stand-in for the asyncpg connection, that records the rows written and rejects rows with a `None` value."""
+class FakeConnection:  # pylint: disable=too-few-public-methods
+    """
+    A stand-in for the asyncpg connection, that records the rows written. It rejects rows with a `None` value and
+    reports rows, that it has already seen, as duplicates.
+    """
 
     def __init__(self):
         self.batches = []
-        self.single_rows = []
+        self.stored = set()
 
-    async def executemany(self, statement, rows):
-        """Store a batch of rows or reject all of them."""
+    async def fetch(self, statement, times, uuids, sids, values):
+        """Store a batch of rows or reject all of them. Returns the position of the duplicates like the database."""
         assert statement == POSTGRES_STMS["insert_data"]
-        if any(row[3] is None for row in rows):
+        rows = list(zip(times, uuids, sids, values))
+        if any(value is None for value in values):
             raise asyncpg.exceptions.NotNullViolationError("null value")
-        self.batches.append(list(rows))
-
-    async def execute(self, statement, *row):
-        """Store a single row or reject it."""
-        assert statement == POSTGRES_STMS["insert_data"]
-        if row[3] is None:
-            raise asyncpg.exceptions.NotNullViolationError("null value")
-        self.single_rows.append(row)
+        self.batches.append(rows)
+        duplicates = []
+        for index, (time, uuid, sid, _) in enumerate(rows, start=1):
+            if (time, uuid, sid) in self.stored:
+                duplicates.append({"idx": index})
+            self.stored.add((time, uuid, sid))
+        return duplicates
 
 
 def create_event(index: int, **kwargs):
@@ -57,7 +60,6 @@ def test_insert_events_as_batch():
     asyncio.run(DatabaseLogger()._insert_events(conn, [create_event(i) for i in range(10)]))
 
     assert conn.batches == [[create_row(i) for i in range(10)]]
-    assert not conn.single_rows
 
 
 @pytest.mark.parametrize(
@@ -71,9 +73,9 @@ def test_insert_events_as_batch():
         42,
     ],
 )
-def test_insert_events_drops_malformed_events(invalid_event):
+def test_insert_events_drops_malformed_events(invalid_event, caplog):
     """
-    Test that malformed events are dropped without affecting the other events.
+    Test that malformed events are dropped and logged without affecting the other events.
     """
     conn = FakeConnection()
 
@@ -81,6 +83,9 @@ def test_insert_events_drops_malformed_events(invalid_event):
     asyncio.run(DatabaseLogger()._insert_events(conn, [create_event(0), invalid_event, create_event(1)]))
 
     assert conn.batches == [[create_row(0), create_row(1)]]
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Invalid data received ({invalid_event}). Dropping it."
+    ]
 
 
 def test_insert_events_without_valid_events():
@@ -93,12 +98,11 @@ def test_insert_events_without_valid_events():
     asyncio.run(DatabaseLogger()._insert_events(conn, [{"uuid": "not a uuid"}]))
 
     assert not conn.batches
-    assert not conn.single_rows
 
 
-def test_insert_events_falls_back_to_single_rows():
+def test_insert_events_falls_back_to_single_rows(caplog):
     """
-    Test that the good rows are stored, if the database rejects a batch.
+    Test that the good rows are stored and the bad row is logged, if the database rejects a batch.
     """
     conn = FakeConnection()
     events = [create_event(0), create_event(1, value=None), create_event(2)]
@@ -106,5 +110,36 @@ def test_insert_events_falls_back_to_single_rows():
     # pylint: disable-next=protected-access
     asyncio.run(DatabaseLogger()._insert_events(conn, events))
 
-    assert not conn.batches
-    assert conn.single_rows == [create_row(0), create_row(2)]
+    assert conn.batches == [[create_row(0)], [create_row(2)]]
+    assert [record.getMessage() for record in caplog.records] == [f"Invalid data received ({events[1]}). Dropping it."]
+
+
+def test_insert_events_logs_duplicates(caplog):
+    """
+    Test that the events, which are reported as duplicates by the database, are logged.
+    """
+    conn = FakeConnection()
+    events = [create_event(0), create_event(1), create_event(0), create_event(2)]
+
+    # pylint: disable-next=protected-access
+    asyncio.run(DatabaseLogger()._insert_events(conn, events))
+
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Duplicate data received ({events[2]}). Dropping it."
+    ]
+
+
+def test_insert_events_logs_duplicates_in_fallback(caplog):
+    """
+    Test that duplicates are logged as well, if the rows are inserted one by one.
+    """
+    conn = FakeConnection()
+    events = [create_event(0), create_event(1, value=None), create_event(0)]
+
+    # pylint: disable-next=protected-access
+    asyncio.run(DatabaseLogger()._insert_events(conn, events))
+
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Invalid data received ({events[1]}). Dropping it.",
+        f"Duplicate data received ({events[2]}). Dropping it.",
+    ]

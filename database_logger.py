@@ -45,11 +45,35 @@ from _version import __version__
 from typedefs import DatabaseParams, MQTTParams
 
 POSTGRES_STMS = {
+    # Inserts a batch of events in a single round trip and returns the (1-based) position of every event, that is
+    # already in the database. The events are passed as one array per column.
     # The database rejects rows without a sensor id (sensor_data.sensor_id is NOT NULL) and duplicates. A batch is a
     # single transaction, so one rejected row would abort all of it. Therefore, events of unknown or disabled sensors
-    # are filtered by the statement, because they do not match any row in the sensors table, and duplicates are skipped.
-    "insert_data": "INSERT INTO sensor_data (time, sensor_id, value) SELECT $1, id, $4 FROM sensors WHERE"
-    " uuid=$2 AND sensor_sid=$3 AND enabled ON CONFLICT DO NOTHING",
+    # are filtered by the statement, because they do not match any row in the sensors table, and duplicates are skipped
+    # and reported instead.
+    "insert_data": """
+        WITH events AS (
+            SELECT data.idx, data.time, sensors.id AS sensor_id, data.value
+            FROM unnest($1::timestamptz[], $2::uuid[], $3::integer[], $4::numeric[])
+                WITH ORDINALITY AS data(time, uuid, sid, value, idx)
+            JOIN sensors ON sensors.uuid = data.uuid AND sensors.sensor_sid = data.sid AND sensors.enabled
+        ), inserted AS (
+            INSERT INTO sensor_data (time, sensor_id, value)
+            SELECT time, sensor_id, value FROM events
+            ON CONFLICT DO NOTHING
+            RETURNING time, sensor_id
+        )
+        SELECT idx FROM (
+            SELECT
+                events.idx,
+                inserted.sensor_id IS NOT NULL AS is_inserted,
+                row_number() OVER (PARTITION BY events.sensor_id, events.time ORDER BY events.idx) AS occurrence
+            FROM events
+            LEFT JOIN inserted ON inserted.sensor_id = events.sensor_id AND inserted.time = events.time
+        ) AS result
+        WHERE NOT is_inserted OR occurrence > 1
+        ORDER BY idx
+    """,
 }
 
 # The maximum number of events written to the database in a single round trip. The batches only fill up when there is a
@@ -291,9 +315,31 @@ class DatabaseLogger:
         # str() makes sure, that a uuid, which is not a string, is rejected with a ValueError
         return timestamp, UUID(str(item["uuid"])), item.get("sid", 0), item["value"]
 
+    @staticmethod
+    async def _insert_rows(conn: asyncpg.Connection, rows: list[DatabaseRow]) -> list[int]:
+        """
+        Write rows to the database using a single round trip and a single transaction.
+
+        Parameters
+        ----------
+        conn: asyncpg.Connection
+            The database connection
+        rows: list of tuple of datetime, UUID, int and int or Decimal
+            The rows to be inserted into the database
+
+        Returns
+        -------
+        list of int
+            The indices of the rows, that were not inserted, because they are already in the database.
+        """
+        # The statement takes one array per column
+        duplicates = await conn.fetch(POSTGRES_STMS["insert_data"], *zip(*rows))
+        return [record["idx"] - 1 for record in duplicates]  # The database starts counting at 1
+
     async def _insert_events(self, conn: asyncpg.Connection, events: list[DataEventDict]) -> None:
         """
-        Write a batch of events to the database using a single round trip. Malformed events are dropped.
+        Write a batch of events to the database using a single round trip. Malformed events and duplicates are dropped
+        and logged.
 
         Parameters
         ----------
@@ -302,31 +348,37 @@ class DatabaseLogger:
         events: list of DataEventDict
             The events to be inserted into the database
         """
+        valid_events: list[DataEventDict] = []
         rows: list[DatabaseRow] = []
         for item in events:
             try:
                 rows.append(self._parse_event(item))
+                valid_events.append(item)
             except (KeyError, TypeError, ValueError):
                 self.__logger.warning("Invalid data received (%s). Dropping it.", item)
         if not rows:
             return
 
+        duplicates: list[DataEventDict] = []
         try:
-            # All rows are sent in one go and are committed as a single transaction
-            await conn.executemany(POSTGRES_STMS["insert_data"], rows)
+            duplicates = [valid_events[index] for index in await self._insert_rows(conn, rows)]
         except (
             asyncpg.exceptions.DataError,
             asyncpg.exceptions.IntegrityConstraintViolationError,
         ):
             # At least one of the rows was rejected, and the database has rolled back the whole batch. Insert the rows
             # one by one to store the good ones and drop the bad ones.
-            for row in rows:
+            for item, row in zip(valid_events, rows):
                 try:
-                    await conn.execute(POSTGRES_STMS["insert_data"], *row)
-                except asyncpg.exceptions.IntegrityConstraintViolationError:
-                    pass  # rejected by a constraint, e.g. a value that is NULL
-                except asyncpg.exceptions.DataError:
-                    self.__logger.warning("Invalid data received (%s). Dropping it.", row)
+                    if await self._insert_rows(conn, [row]):
+                        duplicates.append(item)
+                except (
+                    asyncpg.exceptions.DataError,
+                    asyncpg.exceptions.IntegrityConstraintViolationError,  # e.g. a value that is NULL
+                ):
+                    self.__logger.warning("Invalid data received (%s). Dropping it.", item)
+        for item in duplicates:
+            self.__logger.warning("Duplicate data received (%s). Dropping it.", item)
         if self.__logger.isEnabledFor(logging.DEBUG):
             for item in events:
                 self.__logger.debug("Storing event: (%s).", item)
