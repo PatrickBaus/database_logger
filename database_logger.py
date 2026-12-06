@@ -506,9 +506,9 @@ class DatabaseLogger:
                     "Connection reset by database host (%s:%i). Retrying.",
                     *database_config.host,
                 )
-            except OSError as exc:
+            except OSError as exc:  # Raised while connecting, but also while writing to an established connection
                 self.__logger.error(
-                    "Socket error while connecting to database (%s:%i): %s. Retrying.",
+                    "Socket error on the connection to the database (%s:%i): %s. Retrying.",
                     *database_config.host,
                     exc,
                 )

@@ -346,11 +346,11 @@ def test_consumer_closes_connection_when_cancelled(monkeypatch):
         ],
         [
             OSError(113, "No route to host"),
-            "Socket error while connecting to database (database:5433): [Errno 113] No route to host. Retrying.",
+            "Socket error on the connection to the database (database:5433): [Errno 113] No route to host. Retrying.",
         ],
         [
             TimeoutError("timed out"),
-            "Socket error while connecting to database (database:5433): timed out. Retrying.",
+            "Socket error on the connection to the database (database:5433): timed out. Retrying.",
         ],
     ],
 )
@@ -408,6 +408,30 @@ def test_consumer_reports_reset_connection(monkeypatch, caplog):
 
     assert conn.batches == [[create_row(0)]]
     assert get_log(caplog) == [(logging.ERROR, "Connection reset by database host (database:5433). Retrying.")]
+
+
+def test_consumer_reports_socket_error_while_writing(monkeypatch, caplog):
+    """
+    Test that a socket error, that is raised while writing to an established connection, is not reported as an error
+    while connecting. asyncpg reports a lost connection as a `ConnectionDoesNotExistError`, so the only `OSError` it
+    raises from a query is the `TimeoutError` of a query, that ran into its timeout. It does not have a message.
+    """
+    broken_conn = FakeConnection(error=TimeoutError())
+    conn = FakeConnection()
+    database = FakeDatabase(broken_conn, conn)
+
+    with caplog.at_level(logging.INFO):
+        run_consumer(monkeypatch, database, [create_event(i) for i in range(3)])
+
+    assert broken_conn.closed
+    assert conn.batches == [[create_row(i) for i in range(3)]]  # The batch, that was interrupted, is written again
+    log = get_log(caplog)
+    assert [level for level, _ in log] == [logging.INFO, logging.INFO, logging.ERROR, logging.INFO, logging.INFO]
+    # The error is logged after the connection was reported as established, so it must not blame the connection attempt
+    assert log[1] == (logging.INFO, "Successfully connected consumer (worker 0) to database at 'database:5433'.")
+    assert log[2][1].startswith("Socket error on the connection to the database (database:5433): ")
+    assert log[2][1].endswith(" Retrying.")
+    assert "while connecting" not in log[2][1]
 
 
 def test_consumer_delays_reconnect(monkeypatch, caplog, sleep_delays):
