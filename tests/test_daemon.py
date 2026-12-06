@@ -1,0 +1,360 @@
+"""
+Tests for starting and stopping the database logger.
+"""
+
+import asyncio
+import logging
+import os
+import runpy
+import signal
+import warnings
+
+import pytest
+
+import database_logger
+from database_logger import DatabaseLogger, main
+from tests.helpers import TEST_TIMEOUT
+from typedefs import DatabaseParams, MQTTParams
+
+ENVIRONMENT_VARIABLES = (
+    "APPLICATION_LOG_LEVEL",
+    "DATABASE_HOST",
+    "DATABASE_NAME",
+    "DATABASE_PASSWORD",
+    "DATABASE_PASSWORD_FILE",
+    "DATABASE_USER",
+    "DATABASE_USER_FILE",
+    "MQTT_CLIENT_ID",
+    "MQTT_CLIENT_PASSWORD",
+    "MQTT_CLIENT_PASSWORD_FILE",
+    "MQTT_CLIENT_USER",
+    "MQTT_CLIENT_USER_FILE",
+    "MQTT_HOST",
+)
+
+BANNER = "#################################################"
+
+
+class Workers:  # pylint: disable=too-few-public-methods
+    """
+    Replaces the producer and the consumers of the logger and records the parameters they are started with.
+
+    Parameters
+    ----------
+    stop_signal: signal.Signals, optional
+        If set, the workers run until they are cancelled, and the producer sends this signal to the process, when it is
+        started. Otherwise, the workers return immediately.
+    """
+
+    def __init__(self, monkeypatch, stop_signal: signal.Signals | None = None):
+        self.__stop_signal = stop_signal
+        self.consumers: list[tuple[asyncio.Queue, DatabaseParams, str]] = []
+        self.producers: list[tuple[asyncio.Queue, MQTTParams]] = []
+        self.cancelled = 0
+        monkeypatch.setattr(DatabaseLogger, "mqtt_consumer", self.__mqtt_consumer)
+        monkeypatch.setattr(DatabaseLogger, "mqtt_producer", self.__mqtt_producer)
+
+    async def __work(self) -> None:
+        if self.__stop_signal is None:
+            return
+        try:
+            # The timeout fails the test, if the logger does not shut down
+            await asyncio.wait_for(asyncio.Event().wait(), TEST_TIMEOUT)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+
+    async def __mqtt_consumer(self, input_queue: asyncio.Queue, database_config: DatabaseParams, worker_name: str):
+        self.consumers.append((input_queue, database_config, worker_name))
+        await self.__work()
+
+    async def __mqtt_producer(self, mqtt_config: MQTTParams, output_queue: asyncio.Queue):
+        self.producers.append((output_queue, mqtt_config))
+        if self.__stop_signal is not None:
+            os.kill(os.getpid(), self.__stop_signal)
+        await self.__work()
+
+
+@pytest.fixture(name="environment")
+def fixture_environment(monkeypatch) -> pytest.MonkeyPatch:
+    """
+    Set the environment variables, that are required to start the logger, and remove the optional ones.
+    """
+    for name in ENVIRONMENT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MQTT_HOST", "broker1,broker2:1884")
+    monkeypatch.setenv("DATABASE_HOST", "database")
+    monkeypatch.setenv("DATABASE_USER", "user")
+    monkeypatch.setenv("DATABASE_PASSWORD", "secret")
+    return monkeypatch
+
+
+def get_log(caplog) -> list[tuple[int, str]]:
+    """Get the log level and the message of everything logged by the logger."""
+    return [(record.levelno, record.getMessage()) for record in caplog.records if record.name == "database_logger"]
+
+
+def test_run_starts_workers(environment, caplog):
+    """
+    Test that the logger reads its configuration from the environment and starts the producer and the consumers, which
+    share a queue.
+    """
+    workers = Workers(environment)
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(DatabaseLogger().run())
+
+    mqtt_config = MQTTParams(hosts="broker1,broker2:1884", identifier=None, username=None, password=None)
+    database_config = DatabaseParams(host="database:5432", username="user", password="secret", database="sensors")
+    assert [config for _, config in workers.producers] == [mqtt_config]
+    assert [(config, name) for _, config, name in workers.consumers] == [
+        (database_config, f"MQTT consumer {i}") for i in range(5)
+    ]
+    queues = [queue for queue, *_ in workers.producers + workers.consumers]
+    assert all(queue is queues[0] for queue in queues)
+    assert get_log(caplog) == [
+        (logging.WARNING, BANNER),
+        (logging.WARNING, f"Starting Kraken logger v{database_logger.__version__}..."),
+        (logging.WARNING, BANNER),
+        (
+            logging.WARNING,
+            "No MQTT client id set. Durable queues cannot be enabled. Events will be lost when the logger disconnects "
+            "from the MQTT server.",
+        ),
+    ]
+
+
+def test_run_with_optional_settings(environment, tmp_path, caplog):
+    """
+    Test the optional settings of the logger and that the credentials can be read from secrets files.
+    """
+    for name, secret in (("MQTT_CLIENT_PASSWORD", "mqtt secret"), ("DATABASE_PASSWORD", "database secret")):
+        secret_file = tmp_path / name.lower()
+        secret_file.write_text(f"{secret}\n", encoding="utf-8")
+        environment.setenv(f"{name}_FILE", str(secret_file))
+    environment.setenv("MQTT_CLIENT_ID", "kraken-logger")
+    environment.setenv("MQTT_CLIENT_USER", "mqtt user")
+    environment.setenv("DATABASE_HOST", "database:5433")
+    environment.setenv("DATABASE_NAME", "kraken")
+    workers = Workers(environment)
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(DatabaseLogger().run(number_of_publishers=2))
+
+    assert [config for _, config in workers.producers] == [
+        MQTTParams(
+            hosts="broker1,broker2:1884", identifier="kraken-logger", username="mqtt user", password="mqtt secret"
+        )
+    ]
+    assert [(config, name) for _, config, name in workers.consumers] == [
+        (
+            DatabaseParams(host="database:5433", username="user", password="database secret", database="kraken"),
+            f"MQTT consumer {i}",
+        )
+        for i in range(2)
+    ]
+    assert get_log(caplog)[3:] == [(logging.INFO, "MQTT persistence enabled. Using unique client id: 'kraken-logger'.")]
+
+
+@pytest.mark.parametrize("name", ["MQTT_HOST", "DATABASE_HOST", "DATABASE_USER", "DATABASE_PASSWORD"])
+def test_run_without_required_setting(name, environment, caplog):
+    """
+    Test that the logger reports a required setting, that is missing, and does not start.
+    """
+    environment.delenv(name)
+    workers = Workers(environment)
+
+    asyncio.run(main())
+
+    assert not workers.producers
+    assert not workers.consumers
+    assert len(caplog.records) == 4
+    assert caplog.records[3].levelno == logging.ERROR
+    assert caplog.records[3].getMessage().startswith(f"Environment variable undefined: {name} not found.")
+
+
+@pytest.mark.parametrize(
+    ["name", "value", "reason"],
+    [
+        ["MQTT_HOST", "", "'' is not a valid hostname or list of hostnames."],
+        ["MQTT_HOST", "broker1,bro^ker2", "'broker1,bro^ker2' is not a valid hostname or list of hostnames."],
+        ["MQTT_HOST", "broker:65536", "'broker:65536' is not a valid hostname or list of hostnames."],
+        ["DATABASE_HOST", "", "'' is not a valid hostname."],
+        ["DATABASE_HOST", "database1,database2", "'database1,database2' is not a valid hostname."],
+    ],
+)
+def test_run_with_invalid_setting(name, value, reason, environment, caplog):
+    """
+    Test that the logger reports a setting, that is not valid, the same way as a missing one and does not start.
+    """
+    environment.setenv(name, value)
+    workers = Workers(environment)
+
+    asyncio.run(main())
+
+    assert not workers.producers
+    assert not workers.consumers
+    assert get_log(caplog)[3:] == [(logging.ERROR, f"Environment variable invalid: {name}: {reason}")]
+    assert caplog.records[3].exc_info is None
+
+
+@pytest.mark.parametrize(
+    ["name", "is_secret"],
+    [
+        ["MQTT_CLIENT_ID", False],
+        ["MQTT_CLIENT_USER", True],
+        ["MQTT_CLIENT_PASSWORD", True],
+        ["DATABASE_USER", True],
+        ["DATABASE_PASSWORD", True],
+        ["DATABASE_NAME", False],
+    ],
+)
+def test_run_reports_every_invalid_setting(name, is_secret, environment, caplog):
+    """
+    Test that every setting, that is validated, is reported by the name of its environment variable, if it is not
+    valid. The environment only contains strings, so the value of the setting is replaced by a number here. The value
+    must not be logged, because it might be a secret.
+    """
+    invalid_value = 1234567890
+
+    def fake_setting(setting, *args, **kwargs):
+        return invalid_value if setting == name else real_settings[is_secret](setting, *args, **kwargs)
+
+    real_settings = {False: database_logger.config, True: database_logger.load_secret}
+    environment.setattr(database_logger, "load_secret" if is_secret else "config", fake_setting)
+    workers = Workers(environment)
+
+    asyncio.run(main())
+
+    assert not workers.producers
+    assert not workers.consumers
+    assert get_log(caplog)[3:] == [
+        (logging.ERROR, f"Environment variable invalid: {name}: Input should be a valid string")
+    ]
+    assert str(invalid_value) not in caplog.text
+
+
+def test_run_reports_all_invalid_settings(environment, caplog):
+    """
+    Test that each setting is reported on its own line, if several settings of the same service are not valid.
+    """
+    environment.setattr(database_logger, "load_secret", lambda *args, **kwargs: 1234567890)
+    workers = Workers(environment)
+
+    asyncio.run(main())
+
+    assert not workers.producers
+    assert get_log(caplog)[3:] == [
+        (logging.ERROR, "Environment variable invalid: MQTT_CLIENT_USER: Input should be a valid string"),
+        (logging.ERROR, "Environment variable invalid: MQTT_CLIENT_PASSWORD: Input should be a valid string"),
+    ]
+
+
+def test_every_validated_setting_has_a_name():
+    """
+    Test that the logger knows the environment variable of every setting, that is validated.
+    """
+    assert {model: set(fields) for model, fields in database_logger.SETTING_NAMES.items()} == {
+        model.__name__: set(model.model_fields) for model in (MQTTParams, DatabaseParams)
+    }
+
+
+@pytest.mark.parametrize("stop_signal", [signal.SIGHUP, signal.SIGTERM, signal.SIGINT])
+def test_signal_shuts_down_logger(stop_signal, environment, caplog):
+    """
+    Test that the logger cancels its workers and returns without an error, if it is told to stop by a signal.
+    """
+    workers = Workers(environment, stop_signal=stop_signal)
+
+    asyncio.run(main())
+
+    assert len(workers.producers) == 1
+    assert len(workers.consumers) == 5
+    assert workers.cancelled == 6
+    assert get_log(caplog)[-3:] == [
+        (logging.WARNING, BANNER),
+        (logging.WARNING, "Stopping Daemon..."),
+        (logging.WARNING, BANNER),
+    ]
+
+
+def test_shutdown_cancels_all_other_tasks(caplog):
+    """
+    Test that `shutdown()` cancels every task but the one, that calls it.
+    """
+
+    async def scenario() -> list[bool]:
+        tasks = [asyncio.create_task(asyncio.Event().wait()) for _ in range(3)]
+        await asyncio.sleep(0)  # Start the tasks
+        await DatabaseLogger().shutdown()
+        return [task.cancelled() for task in tasks]
+
+    assert asyncio.run(scenario()) == [True, True, True]
+    assert [record.levelno for record in caplog.records] == [logging.WARNING] * 3
+
+
+def test_shutdown_without_tasks(caplog):
+    """
+    Test that `shutdown()` does not fail, if there is nothing to cancel.
+    """
+    asyncio.run(DatabaseLogger().shutdown())
+
+    assert [record.levelno for record in caplog.records] == [logging.WARNING] * 3
+
+
+def test_shutdown_logs_errors_of_tasks(caplog):
+    """
+    Test that an error raised by a task, while it is cancelled, is logged and does not stop the shutdown.
+    """
+
+    async def failing_cleanup() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise RuntimeError("cleanup failed")
+
+    async def scenario() -> None:
+        task = asyncio.create_task(failing_cleanup())
+        await asyncio.sleep(0)  # Start the task
+        await DatabaseLogger().shutdown()
+        assert task.done()
+
+    asyncio.run(scenario())
+
+    assert [record.getMessage() for record in caplog.records][3:] == ["Error while reaping tasks during shutdown"]
+    assert caplog.records[3].levelno == logging.ERROR
+    assert isinstance(caplog.records[3].exc_info[1], RuntimeError)
+
+
+@pytest.mark.parametrize(
+    ["log_level", "result"],
+    [
+        [None, logging.INFO],
+        ["debug", logging.DEBUG],
+        ["30", logging.WARNING],
+        ["unknown", logging.INFO],
+    ],
+)
+def test_entry_point(log_level, result, environment, caplog):
+    """
+    Test running the logger as a script: It sets up the logging with the log level of the environment and runs the
+    logger until it returns. Here, it returns immediately, because the MQTT broker is not configured.
+    """
+    environment.delenv("MQTT_HOST")
+    if log_level is not None:
+        environment.setenv("APPLICATION_LOG_LEVEL", log_level)
+    logging_config = []
+    environment.setattr(logging, "basicConfig", lambda **kwargs: logging_config.append(kwargs))
+
+    with warnings.catch_warnings():  # Undo the changes of the script, when done
+        runpy.run_path(database_logger.__file__, run_name="__main__")
+        resource_warning_filter = warnings.filters[0]
+
+    assert [config["level"] for config in logging_config] == [result]
+    # Mistakes managing asynchronous resources must always be reported
+    assert resource_warning_filter[0] == "always"
+    assert resource_warning_filter[2] is ResourceWarning
+    assert [(record.name, record.levelno) for record in caplog.records] == [("__main__", logging.WARNING)] * 3 + [
+        ("__main__", logging.ERROR)
+    ]
+    assert caplog.records[3].getMessage().startswith("Environment variable undefined: MQTT_HOST not found.")
