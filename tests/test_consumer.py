@@ -31,23 +31,32 @@ class FakeConnection:
     Parameters
     ----------
     error: Exception, optional
-        Raised instead of storing the rows, e.g. to simulate a connection, that is lost.
+        Raised instead of storing the rows, e.g. to simulate a connection, that is lost while writing.
+    lost: bool, default=False
+        Simulate a connection, that was lost while it was idle. asyncpg marks such a connection as closed.
     """
 
-    def __init__(self, error: Exception | None = None):
+    def __init__(self, error: Exception | None = None, lost: bool = False):
         self.batches: list[list[tuple]] = []
         self.stored: set[tuple] = set()
         self.closed = False
         self.__error = error
+        self.__lost = lost
 
     async def close(self):
         """Close the connection."""
         self.closed = True
 
+    def is_closed(self) -> bool:
+        """Returns `True`, if the connection was closed or lost."""
+        return self.closed or self.__lost
+
     async def fetch(self, statement, times, uuids, sids, values):
         """Store a batch of rows or reject all of them. Returns the rows, that were skipped, like the database."""
         assert statement == POSTGRES_STMS["insert_data"]
         assert not self.closed
+        if self.__lost:
+            raise asyncpg.exceptions.InterfaceError("connection is closed")
         if self.__error is not None:
             raise self.__error
         rows = list(zip(times, uuids, sids, values))
@@ -340,9 +349,13 @@ def test_consumer_closes_connection_when_cancelled(monkeypatch):
             ConnectionRefusedError(111, "Connect call failed"),
             "Connection refused by database host (database:5433). Retrying.",
         ],
-        [
+        [  # The connection is dropped right after it was accepted
             ConnectionResetError(104, "Connection reset by peer"),
             "Connection reset by database host (database:5433). Retrying.",
+        ],
+        [  # The connection is dropped later during the handshake
+            asyncpg.exceptions.ConnectionDoesNotExistError("connection was closed in the middle of operation"),
+            "Connection to database host (database:5433) lost. Reconnecting.",
         ],
         [
             OSError(113, "No route to host"),
@@ -374,8 +387,6 @@ def test_consumer_retries_to_connect(error, message, monkeypatch, caplog):
     [
         asyncpg.exceptions.InterfaceError("connection is closed"),
         asyncpg.exceptions.ConnectionDoesNotExistError("connection was closed in the middle of operation"),
-        asyncpg.exceptions.AdminShutdownError("terminating connection due to administrator command"),
-        ConnectionResetError(104, "Connection reset by peer"),
         OSError(110, "Connection timed out"),
     ],
 )
@@ -396,19 +407,72 @@ def test_consumer_keeps_events_when_connection_is_lost(error, monkeypatch, caplo
     assert [record.levelno for record in caplog.records] == [logging.ERROR]
 
 
-def test_consumer_reports_reset_connection(monkeypatch, caplog):
+def lost_connection(cause: BaseException | None = None) -> asyncpg.exceptions.ConnectionDoesNotExistError:
     """
-    Test that a connection, that is reset by the database host while writing, is not reported as refused. The host did
-    accept the connection, so the two must be told apart in the log.
+    Create the exception asyncpg raises from a query, if the connection is lost before the query is done. asyncpg
+    appends the error, that the database sent before it closed the connection, to the message and chains it.
     """
-    broken_conn = FakeConnection(error=ConnectionResetError(104, "Connection reset by peer"))
+    message = "connection was closed in the middle of operation"
+    if isinstance(cause, asyncpg.exceptions.PostgresError):
+        message += f": {cause}"
+    error = asyncpg.exceptions.ConnectionDoesNotExistError(message)
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ["error", "message"],
+    [
+        [  # The database host closed the connection
+            lost_connection(),
+            "Connection to database host (database:5433) lost. Reconnecting.",
+        ],
+        [  # The database host reset the connection
+            lost_connection(ConnectionResetError(104, "Connection reset by peer")),
+            "Connection to database host (database:5433) lost. Reconnecting.",
+        ],
+        [  # The database was shut down or the connection was terminated by an administrator
+            lost_connection(
+                asyncpg.exceptions.AdminShutdownError("terminating connection due to administrator command")
+            ),
+            "Connection to database host (database:5433) lost: terminating connection due to administrator command. "
+            "Reconnecting.",
+        ],
+    ],
+)
+def test_consumer_reports_lost_connection(error, message, monkeypatch, caplog):
+    """
+    Test that a connection, that is lost while writing, is reported as lost using a single line. asyncpg does not raise
+    the error of the socket, but a `ConnectionDoesNotExistError`, which is a `PostgresError`. It must not be reported
+    like an error of the database. The events are written again using the next connection.
+    """
+    broken_conn = FakeConnection(error=error)
     conn = FakeConnection()
     database = FakeDatabase(broken_conn, conn)
 
-    run_consumer(monkeypatch, database, [create_event(0)])
+    run_consumer(monkeypatch, database, [create_event(i) for i in range(3)])
 
-    assert conn.batches == [[create_row(0)]]
-    assert get_log(caplog) == [(logging.ERROR, "Connection reset by database host (database:5433). Retrying.")]
+    assert broken_conn.closed
+    assert conn.batches == [[create_row(i) for i in range(3)]]
+    assert get_log(caplog) == [(logging.ERROR, message)]
+    assert caplog.records[0].exc_info is None
+
+
+def test_consumer_reports_connection_lost_while_idle(monkeypatch, caplog):
+    """
+    Test that a connection, that was lost while the consumer was waiting for events, is reported as lost. asyncpg only
+    marks such a connection as closed and rejects the next query with an `InterfaceError`. The events are written using
+    the next connection.
+    """
+    broken_conn = FakeConnection(lost=True)
+    conn = FakeConnection()
+    database = FakeDatabase(broken_conn, conn)
+
+    run_consumer(monkeypatch, database, [create_event(i) for i in range(3)])
+
+    assert broken_conn.closed
+    assert conn.batches == [[create_row(i) for i in range(3)]]
+    assert get_log(caplog) == [(logging.ERROR, "Connection to database host (database:5433) lost. Reconnecting.")]
 
 
 def test_consumer_reports_timeout_while_writing(monkeypatch, caplog):

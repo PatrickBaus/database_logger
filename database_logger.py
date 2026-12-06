@@ -480,11 +480,29 @@ class DatabaseLogger:
                             # Do not wait for more data, but take everything that is already there
                             while len(batch) < max_batch_size and not input_queue.empty():
                                 batch.append(input_queue.get_nowait())
+                        if conn.is_closed():
+                            # The connection was lost while waiting for events. asyncpg does not raise an error then,
+                            # but rejects the next query with an InterfaceError.
+                            self.__logger.error(
+                                "Connection to database host (%s:%i) lost. Reconnecting.",
+                                *database_config.host,
+                            )
+                            break
                         # TODO: catch asyncpg.exceptions.InvalidPasswordError
                         await self._insert_events(conn, batch)
                         for _ in batch:
                             input_queue.task_done()
                         batch.clear()  # Get new events to publish
+            except asyncpg.exceptions.ConnectionDoesNotExistError as exc:
+                # The connection was lost during the handshake or while writing. asyncpg does not raise the error of the
+                # socket, but chains it. If the database sent an error before closing the connection, e.g. because it is
+                # shut down, that error is chained instead and tells the reason.
+                reason = f": {exc.__cause__}" if isinstance(exc.__cause__, asyncpg.exceptions.PostgresError) else ""
+                self.__logger.error(
+                    "Connection to database host (%s:%i) lost%s. Reconnecting.",
+                    *database_config.host,
+                    reason,
+                )
             except (
                 asyncpg.exceptions.InterfaceError,
                 asyncpg.exceptions.CannotConnectNowError,  # DB is reconnecting
@@ -501,7 +519,7 @@ class DatabaseLogger:
                     "Connection refused by database host (%s:%i). Retrying.",
                     *database_config.host,
                 )
-            except ConnectionResetError:  # The host did accept the connection, but dropped it later
+            except ConnectionResetError:  # The connection was accepted, but reset before the database answered
                 self.__logger.error(
                     "Connection reset by database host (%s:%i). Retrying.",
                     *database_config.host,
