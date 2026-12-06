@@ -78,8 +78,6 @@ FROM base AS prod
 LABEL maintainer="Patrick Baus <patrick.baus@physik.tu-darmstadt.de>" \
       description="Kraken sensor data aggregator."
 
-ENV DATABASE_PORT=5432
-
 # Add an unprivileged user with a fixed UID/GID (useful for mounted secrets)
 RUN addgroup -g ${APP_USER_ID} ${APP_USER} \
     && adduser -D -u ${APP_USER_ID} -G ${APP_USER} ${APP_USER}
@@ -112,8 +110,6 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
 # Stage 5: Development stage
 # ============================================
 FROM base AS dev
-
-ENV DATABASE_PORT=5432
 
 RUN apk add --no-cache git \
     && addgroup -g ${APP_USER_ID} ${APP_USER} \
