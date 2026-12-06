@@ -111,7 +111,7 @@ is the preferred way though and any password set via secrets will take precedenc
 ### `DATABASE_PASSWORD_FILE`
 The mount point of the Docker secret from which the `DATABASE_PASSWORD` will be read. Using Docker secrets is a secure
 way to inject a secret into a container as it is not part of the Docker image and cannot be extracted when the container
-is shut down. An example can be found [above](#DATABASE_USER_FILE).
+is shut down. An example can be found [above](#database_user_file).
 
 ### `DATABASE_NAME`
 The name of the database that contains the two tables `sensors` and `sensor_data`. By default, this is `sensors`
@@ -132,6 +132,24 @@ Do not put credentials into this variable (e.g. `user:password@hostname` or an `
 only says which host of the list it is when the logger starts. The host itself is never shown, to keep a misplaced
 password out of the log.
 
+### `MQTT_CLIENT_USER`
+The username used for authentication to the [MQTT](https://en.wikipedia.org/wiki/MQTT) broker. This variable is
+optional. If it is not set, the `Kraken logger` connects without authentication. The user only needs the permission to
+subscribe to the topics below `sensors/`.
+
+### `MQTT_CLIENT_USER_FILE`
+The mount point of the Docker secret from which the `MQTT_CLIENT_USER` will be read. A username set via secrets takes
+precedence over `MQTT_CLIENT_USER`. It works the same way as [`DATABASE_USER_FILE`](#database_user_file).
+
+### `MQTT_CLIENT_PASSWORD`
+The password used for authenticating the `MQTT_CLIENT_USER`. This variable is optional. Using
+[docker secrets](https://docs.docker.com/engine/swarm/secrets/) is the preferred way though and any password set via
+secrets will take precedence.
+
+### `MQTT_CLIENT_PASSWORD_FILE`
+The mount point of the Docker secret from which the `MQTT_CLIENT_PASSWORD` will be read. It works the same way as
+[`DATABASE_PASSWORD_FILE`](#database_password_file).
+
 ### `MQTT_CLIENT_ID`
 If the [MQTT](https://en.wikipedia.org/wiki/MQTT) broker supports persistent sessions an `MQTT_CLIENT_ID` can be set to
 make sure there is no data loss during reconnects. LabKraken publishes all messages with a
@@ -143,10 +161,10 @@ that happens. By default, a random client id is used and persistence is not enab
 ### `APPLICATION_LOG_LEVEL`
 Changes the logging verbosity of the `Kraken logger`. The options are taken from the
 [Python logging](https://docs.python.org/3/library/logging.html#levels) module and can be set `DEBUG`, `INFO`, `WARNING`,
-`ERROR`, `CRITICAL`. The default log level is `INFO`. For more details see [Logging](#LOGGING).
+`ERROR`, `CRITICAL`. The default log level is `INFO`. For more details see [Logging](#logging).
 
 # Catching up after a reconnect
-If an [`MQTT_CLIENT_ID`](#MQTT_CLIENT_ID) is set, the broker stores all messages while the `Kraken logger` is offline and
+If an [`MQTT_CLIENT_ID`](#mqtt_client_id) is set, the broker stores all messages while the `Kraken logger` is offline and
 delivers them when it reconnects. The logger writes such a backlog to the database in batches of up to 1000 events,
 so the time it takes to catch up is usually determined by the broker.
 
