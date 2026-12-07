@@ -92,13 +92,17 @@ py-modules = []
 [dependency-groups]
 dev = [
     "black~=26.10.1",
-    "blacken-docs~=1.21.0",
     "build~=1.6.1",
     "isort~=9.0.2",
     "pre_commit~=4.7.0",
+    {include-group = "docs"},
     {include-group = "lint"},
     {include-group = "test"},
     {include-group = "version"},
+]
+# Checks the code blocks in the documentation, see the job "docs" in .github/workflows/ci.yml
+docs = [
+    "blacken-docs~=1.21.0",
 ]
 lint = [
     "mypy~=2.4.1",
