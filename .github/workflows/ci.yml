@@ -80,8 +80,8 @@ jobs:
               .github/workflows/ci.yml) code=true ;;
               # Documentation: only needs the documentation check.
               *.md|*.rst) docs=true ;;
-              # Files that neither change what the image does nor are checked by the jobs below.
-              LICENSE|.gitignore|.pre-commit-config.yaml|.github/*|scripts/*|requirements-workflows.txt) ;;
+              # Files that neither end up in the image (.dockerignore) nor are checked by the jobs below.
+              .gitignore|.pre-commit-config.yaml|.github/*|scripts/*|requirements-workflows.txt) ;;
               *) code=true ;;
             esac
           done <<< "${files}"
