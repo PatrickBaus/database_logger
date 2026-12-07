@@ -28,8 +28,79 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # Decides which of the jobs below have to run. The workflow itself must always start: the required status check
+  # ("CI passed", see the job `ci-passed` below) is never reported by a workflow that was not triggered, which is what
+  # a `paths-ignore` filter on the trigger would cause.
+  changes:
+    name: Detect changed files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      # 'true' if anything changed that can affect the application, the image or this pipeline.
+      code: ${{ steps.filter.outputs.code }}
+      # 'true' if a Markdown or reST file changed.
+      docs: ${{ steps.filter.outputs.docs }}
+    steps:
+    - name: Checkout source repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        # Full history: a push is compared against the commit the branch pointed to before.
+        fetch-depth: 0
+
+    - name: Classify changed files
+      id: filter
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        REF_TYPE: ${{ github.ref_type }}
+        BEFORE: ${{ github.event.before }}
+      run: |
+        set -euo pipefail
+
+        # When in doubt, run everything.
+        code=true
+        docs=true
+
+        files=""
+        known=false
+        if [ "${EVENT_NAME}" = "pull_request" ]; then
+          # The checkout is the merge commit of the pull request: its first parent is the base branch.
+          if files="$(git diff --name-only HEAD^1 HEAD)"; then known=true; fi
+        elif [ "${REF_TYPE}" = "branch" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+          if files="$(git diff --name-only "${BEFORE}" HEAD)"; then known=true; fi
+        fi
+
+        if [ "${known}" = "true" ]; then
+          code=false
+          docs=false
+          while IFS= read -r file; do
+            [ -n "${file}" ] || continue
+            case "${file}" in
+              # This pipeline is tested by running it.
+              .github/workflows/ci.yml) code=true ;;
+              # Documentation: only needs the documentation check.
+              *.md|*.rst) docs=true ;;
+              # Files that neither end up in the image (.dockerignore) nor are checked by the jobs below.
+              .gitignore|.pre-commit-config.yaml|.github/*|scripts/*|requirements-workflows.txt) ;;
+              *) code=true ;;
+            esac
+          done <<< "${files}"
+          echo "Changed files:"
+          echo "${files}"
+        else
+          echo "Could not determine the changed files (tag, new branch or missing history): running everything."
+        fi
+
+        {
+          echo "code=${code}"
+          echo "docs=${docs}"
+        } >> "${GITHUB_OUTPUT}"
+        echo "Application, image or pipeline changed: **${code}**. Documentation changed: **${docs}**." >> "${GITHUB_STEP_SUMMARY}"
+
   tests:
     name: Run Python tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -84,6 +155,35 @@ jobs:
     - name: Run Black
       run: |
         black --check .
+
+    - name: Run blacken-docs (Documentation)
+      # This checks all Markdown and reST files in your repo
+      run: |
+        git ls-files -z '*.md' '*.rst' | xargs -0 --no-run-if-empty blacken-docs --line-length=120 --check --
+
+  # The tests above also check the documentation, but they do not run for a change that only touches it.
+  docs:
+    name: Check documentation
+    needs: changes
+    if: needs.changes.outputs.docs == 'true' && needs.changes.outputs.code != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+    - name: Checkout source repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.14"
+
+    - name: Install dependencies for checking the documentation
+      run: |
+        python3 -m pip install --upgrade pip  # --group needs pip 25.1
+        python3 -m pip install --group docs
 
     - name: Run blacken-docs (Documentation)
       # This checks all Markdown and reST files in your repo
@@ -157,7 +257,52 @@ jobs:
       if: always()
       run: docker rm -f database_logger
 
+  # The one status check to require in the rulesets. It summarises the jobs it needs, so the rulesets do not have to
+  # list the legs of the matrix ("Run Python tests (3.11)", ...) and do not change with the Python versions.
+  # A new job that must pass before a merge only has to be added to `needs`.
+  ci-passed:
+    name: CI passed
+    needs:
+      - changes
+      - tests
+      - docs
+      - prepare
+      - smoke-test
+    # Always run: a skipped job satisfies a required status check, so a failed job above must not skip this one.
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Only reads the results of the other jobs.
+    permissions: {}
+
+    steps:
+    - name: Check the results of the required jobs
+      env:
+        NEEDS: ${{ toJSON(needs) }}
+      run: |
+        set -euo pipefail
+
+        jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "${NEEDS}"
+
+        # A job may only be skipped, if the change detection ran and found nothing for it to check. A job that failed,
+        # was cancelled or was skipped, because a job it needs failed, fails the check.
+        if jq -e '
+          def passed($required): .result == "success" or (.result == "skipped" and ($required | not));
+          (.changes.outputs.code == "true") as $code |
+          ((.changes.outputs.docs == "true") and ($code | not)) as $docs |
+          (.changes.result == "success") and (.tests | passed($code)) and (.prepare | passed($code)) and
+          (."smoke-test" | passed($code)) and (.docs | passed($docs))
+        ' <<< "${NEEDS}" > /dev/null; then
+          echo "All required jobs passed."
+        else
+          echo "::error::Not all required jobs passed, see the results above."
+          exit 1
+        fi
+
   prepare:
+    needs: changes
+    # No smoke test and no new image for changes that do not end up in the image.
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -12,6 +12,9 @@ updates:
 
   - package-ecosystem: "pip"
     directory: "/"
+    # Raise the pinned version instead of widening the range: "~=1.2.3" becomes "~=1.3.0", not ">=1.2.3,<1.4".
+    # By default Dependabot treats a project with a description as a library and widens.
+    versioning-strategy: "increase"
     schedule:
       interval: "daily"
     commit-message:
