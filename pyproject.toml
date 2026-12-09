@@ -91,7 +91,7 @@ py-modules = []
 
 [dependency-groups]
 dev = [
-    "black~=26.10.1",
+    "black~=26.12.0",
     "build~=1.6.1",
     "isort~=9.0.2",
     "pre_commit~=4.7.0",
