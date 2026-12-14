@@ -134,12 +134,15 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Create pull request
-        if: steps.compare.outputs.update == 'true'
-        uses: Quantum-Electronic-Devices/create-pull-request@53004b9edc072770eb55f66e37d81eb8850b96ee # v1.0.1
+      # Keeps one pull request (branch bot/update-python) up to date: a newer version overwrites it instead of
+      # opening another one. Runs even without an update, so that an obsolete pull request is closed.
+      - name: Create or update pull request
+        if: steps.current.outputs.supported == 'true'
+        uses: Quantum-Electronic-Devices/update-hash-pinned-requirements/pull-request@75010741755efd4f2c10c7d1c7c04ea74c164b76 # v1.1.0
         with:
           github-token: ${{ steps.app-token.outputs.token }}
-          branch: chore/update-python/${{ steps.latest.outputs.version }}
+          files: ${{ env.DOCKERFILE }}
+          branch: bot/update-python
           title: "[docker] Bump Python to ${{ steps.latest.outputs.version }}"
           body: |
             Alpine v${{ steps.current.outputs.alpine }} now ships `python3` **${{ steps.latest.outputs.full }}** on all build architectures (${{ env.ALPINE_ARCHES }}).
@@ -147,43 +150,8 @@ jobs:
             Updates `PYTHON_VERSION` in `${{ env.DOCKERFILE }}`:
             `${{ steps.current.outputs.python }}` → `${{ steps.latest.outputs.version }}`
 
-            _Opened automatically by the "Update Python version" workflow._
+            _Maintained automatically by the "Update Python version" workflow: newer versions update this pull request
+            instead of opening another one._
           labels: dependencies, docker, python
-
-      - name: Close superseded pull requests
-        # Runs on every successful check, not only after a bump: this also cleans up
-        # PRs made redundant by a manual Python bump on the default branch.
-        if: steps.current.outputs.supported == 'true'
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          GH_REPO: ${{ github.repository }}
-          PREFIX: chore/update-python/
-          UPDATE: ${{ steps.compare.outputs.update }}
-          CURRENT: ${{ steps.current.outputs.python }}
-          LATEST: ${{ steps.latest.outputs.version }}
-        run: |
-          # With a bump, the PR for $LATEST is kept and every older one is superseded by it.
-          # Without one, the default branch already pins $CURRENT, so any PR up to it is redundant.
-          if [ "$UPDATE" = "true" ]; then
-            keep="$LATEST"
-            target="$LATEST"
-          else
-            keep=""
-            target="$CURRENT"
-          fi
-          gh pr list --state open --limit 100 --json number,headRefName \
-            --jq ".[] | select(.headRefName | startswith(\"$PREFIX\")) | \"\(.number) \(.headRefName)\"" \
-          | while read -r number branch; do
-              version="${branch#"$PREFIX"}"
-              [ "$version" = "$keep" ] && continue
-              # Only close PRs for versions at or below the target, never newer ones
-              [ "$(printf '%s\n%s\n' "$version" "$target" | sort -V | tail -n1)" = "$target" ] || continue
-              if [ -n "$keep" ]; then
-                reason="Superseded by the bump to Python $keep (branch \`${PREFIX}${keep}\`)."
-              else
-                reason="The default branch already pins Python $CURRENT, so this PR is no longer needed."
-              fi
-              echo "Closing #$number ($branch): $reason"
-              gh pr close "$number" --delete-branch --comment "$reason"
-              echo "- Closed #$number (\`$branch\`)" >> "$GITHUB_STEP_SUMMARY"
-            done
+          commit-user-name: patrickbaus-bot[bot]
+          commit-user-id: 365349461
