@@ -106,7 +106,7 @@ docs = [
 ]
 lint = [
     "mypy~=2.4.1",
-    "pylint~=4.1.5",
+    "pylint~=4.2.0",
     "pylint-pydantic~=0.4.1",
 ]
 test = [
