@@ -2,7 +2,7 @@ name: Update requirements
 
 on:
   # Right after the version ranges changed on the default branch, e.g. when a Dependabot pull request was merged.
-  # The pull request this workflow opens only changes requirements.txt, so it does not trigger itself.
+  # The pull request this workflow maintains only changes requirements.txt, so it does not trigger itself.
   push:
     branches:
       - master
@@ -33,38 +33,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
-
-      - name: Install uv
-        run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install --group lock
-
-      # Dependabot only updates the version ranges in pyproject.toml. This moves the hash-pinned
-      # requirements.txt to the newest versions those ranges allow.
-      - name: Regenerate requirements.txt
-        id: lock
-        run: |
-          scripts/update-requirements.sh --upgrade
-          if git diff --quiet -- requirements.txt; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "requirements.txt is up to date." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            # A branch name that is unique per content, so an open pull request for the same result is reused.
-            echo "digest=$(sha256sum requirements.txt | cut -c1-12)" >> "$GITHUB_OUTPUT"
-            {
-              echo '```diff'
-              git diff --unified=0 -- requirements.txt | grep -E '^[+-][A-Za-z0-9]' || true
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Create a token of the GitHub App
-        if: steps.lock.outputs.changed == 'true'
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
@@ -74,16 +43,23 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Create pull request
-        if: steps.lock.outputs.changed == 'true'
-        uses: Quantum-Electronic-Devices/create-pull-request@53004b9edc072770eb55f66e37d81eb8850b96ee # v1.0.1
+      # Dependabot only updates the version ranges in pyproject.toml. This moves the hash-pinned requirements.txt to
+      # the newest versions those ranges allow, and keeps one pull request (branch bot/update-requirements) with the
+      # result up to date instead of opening a new one for every change.
+      - name: Update requirements
+        uses: Quantum-Electronic-Devices/update-hash-pinned-requirements@450618f39f387c9edb67710b9b3fe8bbf02c971b # v2.0.0
         with:
           github-token: ${{ steps.app-token.outputs.token }}
-          branch: chore/update-requirements/${{ steps.lock.outputs.digest }}
+          python-version: "3.14"
+          command: scripts/update-requirements.sh --upgrade
+          files: requirements.txt
           title: "[pip] Update the hash-pinned requirements"
           body: |
             Regenerates `requirements.txt` with the newest versions the ranges in `pyproject.toml` allow
             (`scripts/update-requirements.sh --upgrade`).
 
-            _Opened automatically by the "Update requirements" workflow._
+            _Maintained automatically by the "Update requirements" workflow: newer versions update this pull request
+            instead of opening another one._
           labels: dependencies, python
+          commit-user-name: patrickbaus-bot[bot]
+          commit-user-id: 365349461
