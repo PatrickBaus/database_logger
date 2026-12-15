@@ -13,36 +13,24 @@ acquisition daemon. It can connect to an [MQTT](https://en.wikipedia.org/wiki/MQ
 <!-- START doctoc generated TOC please keep comment here to allow auto update -->
 <!-- DON'T EDIT THIS SECTION, INSTEAD RE-RUN doctoc TO UPDATE -->
 
+## Contents
+
 - [Setup](#setup)
-  - [... via `docker-compose`](#-via-docker-compose)
+- [... via `docker-compose`](#-via-docker-compose)
 - [How to extend this image](#how-to-extend-this-image)
-  - [Environment Variables](#environment-variables)
-    - [`DATABASE_HOST`](#database_host)
-    - [`DATABASE_USER`](#database_user)
-    - [`DATABASE_USER_FILE`](#database_user_file)
-    - [`DATABASE_PASSWORD`](#database_password)
-    - [`DATABASE_PASSWORD_FILE`](#database_password_file)
-    - [`DATABASE_NAME`](#database_name)
-    - [`DATABASE_COMMAND_TIMEOUT`](#database_command_timeout)
-    - [`MQTT_HOST`](#mqtt_host)
-    - [`MQTT_CLIENT_USER`](#mqtt_client_user)
-    - [`MQTT_CLIENT_USER_FILE`](#mqtt_client_user_file)
-    - [`MQTT_CLIENT_PASSWORD`](#mqtt_client_password)
-    - [`MQTT_CLIENT_PASSWORD_FILE`](#mqtt_client_password_file)
-    - [`MQTT_CLIENT_ID`](#mqtt_client_id)
-    - [`APPLICATION_LOG_LEVEL`](#application_log_level)
+- [Environment Variables](#environment-variables)
 - [Catching up after a reconnect](#catching-up-after-a-reconnect)
-  - [RabbitMQ](#rabbitmq)
+- [RabbitMQ](#rabbitmq)
 - [Logging](#logging)
-  - [Dependencies](#dependencies)
-  - [Versioning](#versioning)
-  - [Documentation](#documentation)
-  - [Authors](#authors)
-  - [License](#license)
+- [Dependencies](#dependencies)
+- [Versioning](#versioning)
+- [Documentation](#documentation)
+- [Authors](#authors)
+- [License](#license)
 
 <!-- END doctoc -->
 
-# Setup
+## Setup
 The `Kraken logger` is best installed via the Docker repository provided with this repository.
 
 ## ... via [`docker-compose`](https://github.com/docker/compose)
@@ -73,7 +61,7 @@ services:
       MQTT_HOST: my-mqtt-broker
 ```
 
-# How to extend this image
+## How to extend this image
 The `Kraken logger` image can be configured in many ways and the example given above is a minimalistic example for
 educational purposes only. The easiest way is to use environment variables.
 
@@ -203,7 +191,7 @@ Changes the logging verbosity of the `Kraken logger`. The options are taken from
 [Python logging](https://docs.python.org/3/library/logging.html#levels) module and can be set `DEBUG`, `INFO`, `WARNING`,
 `ERROR`, `CRITICAL`. The default log level is `INFO`. For more details see [Logging](#logging).
 
-# Catching up after a reconnect
+## Catching up after a reconnect
 If an [`MQTT_CLIENT_ID`](#mqtt_client_id) is set, the broker stores all messages while the `Kraken logger` is offline and
 delivers them when it reconnects. The logger writes such a backlog to the database in batches of up to 1000 events,
 so the time it takes to catch up is usually determined by the broker.
@@ -220,7 +208,7 @@ mqtt.prefetch = 1000
 
 The setting is applied to new connections.
 
-# Logging
+## Logging
 The database logger, by default, only logs connection attempts and errors. Events, that are dropped, because they
 are malformed or already stored in the database, are logged as warnings. If writing to the database was interrupted,
 e.g. by a lost connection, the events are written again and those, that the database had already stored, are only logged
