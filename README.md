@@ -10,6 +10,38 @@ This is a simple Python asyncio database logger for the [LabKraken](https://gith
 acquisition daemon. It can connect to an [MQTT](https://en.wikipedia.org/wiki/MQTT) broker and stream the data into a
 [PostgreSQL](https://www.postgresql.org/) or [Timescale](https://www.timescale.com/) database.
 
+<!-- START doctoc generated TOC please keep comment here to allow auto update -->
+<!-- DON'T EDIT THIS SECTION, INSTEAD RE-RUN doctoc TO UPDATE -->
+
+- [Setup](#setup)
+  - [... via `docker-compose`](#-via-docker-compose)
+- [How to extend this image](#how-to-extend-this-image)
+  - [Environment Variables](#environment-variables)
+    - [`DATABASE_HOST`](#database_host)
+    - [`DATABASE_USER`](#database_user)
+    - [`DATABASE_USER_FILE`](#database_user_file)
+    - [`DATABASE_PASSWORD`](#database_password)
+    - [`DATABASE_PASSWORD_FILE`](#database_password_file)
+    - [`DATABASE_NAME`](#database_name)
+    - [`DATABASE_COMMAND_TIMEOUT`](#database_command_timeout)
+    - [`MQTT_HOST`](#mqtt_host)
+    - [`MQTT_CLIENT_USER`](#mqtt_client_user)
+    - [`MQTT_CLIENT_USER_FILE`](#mqtt_client_user_file)
+    - [`MQTT_CLIENT_PASSWORD`](#mqtt_client_password)
+    - [`MQTT_CLIENT_PASSWORD_FILE`](#mqtt_client_password_file)
+    - [`MQTT_CLIENT_ID`](#mqtt_client_id)
+    - [`APPLICATION_LOG_LEVEL`](#application_log_level)
+- [Catching up after a reconnect](#catching-up-after-a-reconnect)
+  - [RabbitMQ](#rabbitmq)
+- [Logging](#logging)
+  - [Dependencies](#dependencies)
+  - [Versioning](#versioning)
+  - [Documentation](#documentation)
+  - [Authors](#authors)
+  - [License](#license)
+
+<!-- END doctoc -->
+
 # Setup
 The `Kraken logger` is best installed via the Docker repository provided with this repository.
 
