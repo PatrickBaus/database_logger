@@ -47,7 +47,7 @@ jobs:
       # the newest versions those ranges allow, and keeps one pull request (branch bot/update-requirements) with the
       # result up to date instead of opening a new one for every change.
       - name: Update requirements
-        uses: Quantum-Electronic-Devices/update-hash-pinned-requirements@450618f39f387c9edb67710b9b3fe8bbf02c971b # v2.0.0
+        uses: Quantum-Electronic-Devices/update-hash-pinned-requirements@60a0e33bcb93351f4dec61902cf9a479722da4f2 # v2.0.1
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           python-version: "3.14"
