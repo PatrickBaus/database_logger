@@ -138,7 +138,7 @@ jobs:
       # opening another one. Runs even without an update, so that an obsolete pull request is closed.
       - name: Create or update pull request
         if: steps.current.outputs.supported == 'true'
-        uses: Quantum-Electronic-Devices/create-pull-request@5bfb1e8f89296b4e7d088c98f40b5047c0dc2fc2 # v2.1.0
+        uses: Quantum-Electronic-Devices/create-pull-request@a4567059643f799db865c294a32a57010da8398f # v2.1.2
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           files: ${{ env.DOCKERFILE }}
