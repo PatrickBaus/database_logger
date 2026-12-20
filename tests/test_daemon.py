@@ -18,8 +18,8 @@ from tests.helpers import TEST_TIMEOUT
 from typedefs import DatabaseParams, MQTTParams
 
 ENVIRONMENT_VARIABLES = (
-    "APPLICATION_LOG_LEVEL",
-    "APPLICATION_LOG_LEVEL_FILE",
+    "LOG_LEVEL",
+    "LOG_LEVEL_FILE",
     "DATABASE_COMMAND_TIMEOUT",
     "DATABASE_COMMAND_TIMEOUT_FILE",
     "DATABASE_HOST",
@@ -594,7 +594,7 @@ def test_entry_point(log_level, result, environment, caplog):
     """
     environment.delenv("MQTT_HOST")
     if log_level is not None:
-        environment.setenv("APPLICATION_LOG_LEVEL", log_level)
+        environment.setenv("LOG_LEVEL", log_level)
     logging_config = []
     environment.setattr(logging, "basicConfig", lambda **kwargs: logging_config.append(kwargs))
 

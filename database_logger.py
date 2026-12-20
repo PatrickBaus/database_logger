@@ -771,7 +771,7 @@ async def main() -> int:
 
 
 def configure_logging() -> None:
-    """Configure the log with the level of the settings (APPLICATION_LOG_LEVEL)."""
+    """Configure the log with the level of the settings (LOG_LEVEL)."""
     logging.basicConfig(
         format="%(asctime)s.%(msecs)03d %(levelname)-8s %(message)s",
         level=read_settings(LogSettings).log_level,
