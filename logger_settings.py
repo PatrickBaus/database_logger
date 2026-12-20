@@ -59,9 +59,9 @@ class MqttSettings(EnvSettings):
         )
 
 
-class DatabaseSettings(EnvSettings):
+class DatabaseServerSettings(EnvSettings):
     """
-    The database: DATABASE_HOST, a single host[:port], the login DATABASE_USER and DATABASE_PASSWORD, the name of the
+    The database server, shared by the logger and migrate.py: DATABASE_HOST, a single host[:port], the name of the
     database DATABASE_NAME, sensors by default, and the time the database has to answer a query
     DATABASE_COMMAND_TIMEOUT.
     """
@@ -69,8 +69,6 @@ class DatabaseSettings(EnvSettings):
     model_config = SettingsConfigDict(env_prefix="DATABASE_", title="DATABASE_*")
 
     host: str
-    user: str
-    password: SecretStr
     name: str = DEFAULT_DATABASE_NAME
     command_timeout: float = Field(default=float(DEFAULT_DATABASE_COMMAND_TIMEOUT), gt=0, allow_inf_nan=False)
 
@@ -81,6 +79,16 @@ class DatabaseSettings(EnvSettings):
         parse_database_host(value)
         return value
 
+
+class DatabaseSettings(DatabaseServerSettings):
+    """
+    The database of the logger: the server (see DatabaseServerSettings) and the login of the logger DATABASE_USER and
+    DATABASE_PASSWORD.
+    """
+
+    user: str
+    password: SecretStr
+
     def parameters(self) -> DatabaseParams:
         """Return the parameters of the connection to the database."""
         return DatabaseParams.model_validate(
@@ -90,6 +98,30 @@ class DatabaseSettings(EnvSettings):
                 "password": self.password.get_secret_value(),
                 "database": self.name,
                 "command_timeout": self.command_timeout,
+            }
+        )
+
+
+class MigrationLoginSettings(EnvSettings):
+    """
+    The login of migrate.py, that owns the schema of the database: MIGRATION_DATABASE_USER and
+    MIGRATION_DATABASE_PASSWORD. migrate.py connects to the server of the logger (see DatabaseServerSettings).
+    """
+
+    model_config = SettingsConfigDict(env_prefix="MIGRATION_DATABASE_", title="MIGRATION_DATABASE_*")
+
+    user: str
+    password: SecretStr
+
+    def parameters(self, server: DatabaseServerSettings) -> DatabaseParams:
+        """Return the parameters of the connection to the database `server` with this login."""
+        return DatabaseParams.model_validate(
+            {
+                "host": server.host,
+                "username": self.user,
+                "password": self.password.get_secret_value(),
+                "database": server.name,
+                "command_timeout": server.command_timeout,
             }
         )
 

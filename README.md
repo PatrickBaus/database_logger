@@ -19,6 +19,7 @@ acquisition daemon. It can connect to an [MQTT](https://en.wikipedia.org/wiki/MQ
 - [... via `docker-compose`](#-via-docker-compose)
 - [How to extend this image](#how-to-extend-this-image)
 - [Environment Variables](#environment-variables)
+- [Migrations of the sensor data database](#migrations-of-the-sensor-data-database)
 - [Catching up after a reconnect](#catching-up-after-a-reconnect)
 - [RabbitMQ](#rabbitmq)
 - [Logging](#logging)
@@ -32,7 +33,9 @@ acquisition daemon. It can connect to an [MQTT](https://en.wikipedia.org/wiki/MQ
 <!-- END doctoc -->
 
 ## Setup
-The `Kraken logger` is best installed via the Docker repository provided with this repository.
+The `Kraken logger` is best installed via the Docker repository provided with this repository. Before it writes to a
+database, the database must be at the schema of its version. Create the tables, or adopt the tables of an existing
+database, with [`migrate.py`](#migrations-of-the-sensor-data-database) before the first start and before each update.
 
 ## ... via [`docker-compose`](https://github.com/docker/compose)
 
@@ -97,9 +100,12 @@ only says so when the logger starts. The value itself is never shown, to keep a 
 
 ### `DATABASE_USER`
 The username used for authentication to the database. This user should have minimal access privileges. The privileges
-required are `SELECT` and `INSERT` on table `sensor_data` and `SELECT` on table `sensors`. Using
-[docker secrets](https://docs.docker.com/engine/swarm/secrets/) is the preferred way though and any password set via
-secrets will take precedence.
+required are `SELECT` and `INSERT` on table `sensor_data` and `SELECT` on table `sensors`, and `SELECT` on the table
+`schema_migrations`, to check the schema version. `migrate.py` grants the latter to everybody (`PUBLIC`), when it creates
+the table, because it only holds the names of the migrations. The logger never changes the schema, so it does not need
+any other privileges. The tables are changed by [`migrate.py`](#migrations-of-the-sensor-data-database) with a login of
+its own. Using [docker secrets](https://docs.docker.com/engine/swarm/secrets/) is the preferred way though and any
+password set via secrets will take precedence.
 
 ### `DATABASE_USER_FILE`
 The mount point of the Docker secret from which the `DATABASE_USER` will be read. Using Docker secrets is a secure way
@@ -151,7 +157,17 @@ The time in seconds the database has to answer a query. By default, this is `60`
 connection is considered broken, e.g. because the database host was powered off or a firewall dropped the connection.
 The logger then reconnects and writes the data again. Writing normally takes milliseconds, so there is no need to change
 it, unless the database is known to block writes for longer. The same time limits each attempt to connect to the
-database.
+database. [`migrate.py`](#migrations-of-the-sensor-data-database) uses it only to connect, because a migration may take
+much longer than writing data.
+
+### `MIGRATION_DATABASE_USER`
+The login, that owns the tables and applies the migrations with
+[`migrate.py`](#migrations-of-the-sensor-data-database). It is only read by `migrate.py`, which needs it, and never by
+the logger. See [The migration login](#the-migration-login) for its privileges. It can be read from a Docker secret
+file with `MIGRATION_DATABASE_USER_FILE` as well.
+
+### `MIGRATION_DATABASE_PASSWORD`
+The password of `MIGRATION_DATABASE_USER`. Prefer a Docker secret file with `MIGRATION_DATABASE_PASSWORD_FILE`.
 
 ### `MQTT_HOST`
 The hostname(s) of the [MQTT](https://en.wikipedia.org/wiki/MQTT) broker used to publish the sensor data. Multiple hostnames can be supplied to connect
@@ -201,6 +217,142 @@ Changes the logging verbosity of the `Kraken logger`. The options are taken from
 [Python logging](https://docs.python.org/3/library/logging.html#levels) module and can be set `DEBUG`, `INFO`, `WARNING`,
 `ERROR`, `CRITICAL`. The default log level is `INFO`. For more details see [Logging](#logging).
 The old name `APPLICATION_LOG_LEVEL` is no longer read. Rename it to `LOG_LEVEL`.
+
+## Migrations of the sensor data database
+The schema of the database, i.e. the tables `sensors` and `sensor_data`, is created and changed by the migrations in
+[`migrations/`](migrations). The logger only writes to a database at the schema of its version, and never changes the
+schema itself.
+
+### How the migrations are applied
+The migrations are applied by hand with [`migrate.py`](migrate.py), never by the logger. `migrate.py` applies them in
+the order of their names, each in a transaction of its own. PostgreSQL changes the schema in a transaction as well, so a
+migration, that fails, leaves no trace and the migrations before it stay applied. The table `schema_migrations` records
+each migration in the same transaction, so a migration is either applied and recorded, or neither. The last one is
+marked as the current one.
+
+* Only one `migrate.py` migrates the database at a time. It holds a PostgreSQL advisory lock, while it migrates. Another
+  one, that starts at the same time, waits and then finds the database up to date. The database releases the lock, if
+  the connection of `migrate.py` is lost.
+* If the database was migrated by a newer version of the logger, i.e. `schema_migrations` names a migration unknown to
+  this version, `migrate.py` refuses to change it, instead of applying the migrations again.
+* The first migration, the baseline, creates the tables on an empty database. `sensor_data` becomes a hypertable
+  partitioned by `time` into chunks of 30 days, if the [TimescaleDB](https://www.timescale.com/) extension is installed
+  in the database, and a plain table otherwise. `migrate.py` does not install the extension, because that needs a
+  superuser. Install it before the first migration, if it is missing: `CREATE EXTENSION IF NOT EXISTS timescaledb;`.
+* A database created before the migrations already has these tables. The baseline adopts them unchanged, if their
+  columns, the primary key, the foreign key and the unique indexes match the schema. Otherwise, it fails, lists the
+  differences and changes nothing, so that they can be fixed by hand. Migrating the baseline back keeps the tables and
+  the data, it only sets the schema version back.
+
+When the logger connects to the database, also after a reconnect, it checks the current migration in
+`schema_migrations`. If the database was not migrated yet, or is at an older schema, the logger logs an error, that
+says to run `migrate.py forward`. If it was migrated by a newer version, the logger logs, that it must be updated.
+Either way, the logger does not write to the database, keeps the events it receives and tries again every few seconds.
+It starts writing, once the database is at its schema. A logger, that is connected, notices a migration only when it
+reconnects.
+
+So to update the logger, migrate the database with the new version first, then restart the logger. E.g. with the
+settings of `migrate.py` (see below) in a file `migration.env`, that only you can read:
+
+```bash
+docker compose pull database_logger
+docker run --rm --network <network of the database> --env-file migration.env \
+  ghcr.io/patrickbaus/database_logger python3 migrate.py forward
+docker compose up -d database_logger
+```
+
+To go back to an older version of the logger, migrate the database back with the newer version, which knows the
+migrations to undo, then start the older version.
+
+### Running `migrate.py`
+[`migrate.py`](migrate.py) connects to the database of the logger (`DATABASE_HOST`, `DATABASE_NAME`) with the
+[migration login](#the-migration-login) `MIGRATION_DATABASE_USER` and `MIGRATION_DATABASE_PASSWORD`, or their `_FILE`
+variants. It reads them like the logger reads its settings, from the environment, secret files or a `.env` file. The
+login of the logger is not used. Run it in the working directory of the Docker image or of the repository:
+
+```bash
+python3 migrate.py status                                 # The migration of the database and the one of this version
+python3 migrate.py forward                                # Apply the new migrations
+python3 migrate.py back 2026-12-20T233636Z_baseline       # Undo the migrations after this one
+python3 migrate.py back initial                           # Undo all migrations
+```
+
+With Docker, run it in the container of the logger, adding the migration login, or in a container of its own in the
+network of the database, e.g. with `DATABASE_HOST`, `DATABASE_NAME` and the migration login in a file `migration.env`:
+
+```bash
+docker exec -it \
+  -e MIGRATION_DATABASE_USER=kraken_owner \
+  -e MIGRATION_DATABASE_PASSWORD_FILE=/run/secrets/database_owner_password \
+  database_logger python3 migrate.py forward
+docker run --rm -it --network <network of the database> --env-file migration.env \
+  ghcr.io/patrickbaus/database_logger python3 migrate.py status
+```
+
+`migrate.py` exits with status `0` on success and `1` on an error, e.g. missing settings, a database, that cannot be
+reached, or a migration, that fails. The errors are logged without a traceback. It waits as long as another `migrate.py`
+holds the lock, and a migration may take long on a large table. Stop it with `Ctrl+C`, the migration, that is running,
+is rolled back.
+
+### The migration login
+The migration login owns the tables, because only the owner may change them. Create it besides the minimal login of the
+logger and make it the owner of the database, so that it may create the tables in the schema `public`:
+
+```sql
+CREATE ROLE kraken_owner LOGIN PASSWORD 'change-me';
+CREATE ROLE kraken LOGIN PASSWORD 'change-me-too';  -- DATABASE_USER of the logger
+ALTER DATABASE sensors OWNER TO kraken_owner;
+```
+
+After the first `migrate.py forward`, grant the logger the privileges it needs, as the migration login:
+
+```sql
+GRANT SELECT, INSERT ON sensor_data TO kraken;
+GRANT SELECT ON sensors TO kraken;
+```
+
+A database created before the migrations keeps its tables. Use the login, that owns them, as the migration login, or
+transfer them as a superuser: `ALTER TABLE sensors OWNER TO kraken_owner; ALTER TABLE sensor_data OWNER TO
+kraken_owner;`. The baseline itself only reads the catalog and creates `schema_migrations`, but the later migrations
+change the tables.
+
+### Writing a migration
+Copy the template to a module named after the current time in ISO 8601 (UTC), e.g. `2026-01-01T120000Z`, and the
+change. Modules starting with an underscore are skipped.
+
+```bash
+cp migrations/_template.py "migrations/$(date -u +%Y-%m-%dT%H%M%SZ)_add_label_index.py"
+```
+
+A migration defines two coroutine functions, that get an [asyncpg](https://magicstack.github.io/asyncpg/) connection:
+`forward()` migrates the database to the new schema, `backward()` back to the previous one. `migrate.py` has opened a
+transaction on the connection, so do not commit, and raise an error to roll the migration back. A migration must not
+import the statements of the logger, because they change with the schema, while a migration must work on the schema it
+was written for, forever. It must work on a plain PostgreSQL as well, i.e. skip the steps, that need TimescaleDB, if
+the extension is not installed.
+
+```python
+async def forward(connection):
+    await connection.execute("CREATE UNIQUE INDEX sensors_enabled_label_key ON sensors (label) WHERE enabled IS TRUE")
+
+
+async def backward(connection):
+    await connection.execute("DROP INDEX sensors_enabled_label_key")
+```
+
+Some statements cannot run in a transaction. Put them in the optional coroutine functions `after_forward(connection)`
+and `after_backward(connection)`, which run after the commit. Send one statement per `connection.execute()`, because
+PostgreSQL runs several statements sent at once in a transaction. They must be safe to run again: `after_forward()` of
+the current migration runs again on each `migrate.py forward`, in case it was interrupted before it was done. With
+TimescaleDB 2.32, these are `CALL refresh_continuous_aggregate(...)` and `CREATE MATERIALIZED VIEW ... WITH
+(timescaledb.continuous)` without `WITH NO DATA`, and in PostgreSQL e.g. `CREATE INDEX CONCURRENTLY`. A continuous
+aggregate, also one on top of another, its policies, `set_chunk_time_interval()`, the compression settings and
+`add_compression_policy()` can be created in the transaction. So create a continuous aggregate `WITH NO DATA` in
+`forward()` and refresh it in `after_forward()`.
+
+The tests in [`tests/test_schema_migrations.py`](tests/test_schema_migrations.py) and
+[`tests/test_baseline_migration.py`](tests/test_baseline_migration.py) run the migrations against a real database, see
+[Tests](#tests). Test a new migration the same way.
 
 ## Catching up after a reconnect
 If an [`MQTT_CLIENT_ID`](#mqtt_client_id) is set, the broker stores all messages while the `Kraken logger` is offline and
@@ -291,8 +443,12 @@ The data is kept in memory and lost, when the container is removed. Set `KRAKEN_
 than 5432. Any other server with TimescaleDB works as well, e.g.
 `KRAKEN_TEST_POSTGRES_URI="postgresql://postgres:secret@127.0.0.1:5432/postgres"`, if the user may create databases.
 Each test gets a database of its own with a unique name, that is dropped afterwards. The tests create the schema of the
-production database from [`tests/schema.sql`](tests/schema.sql). The CI sets `KRAKEN_TEST_POSTGRES_REQUIRED=1`, so that
-these tests fail instead of being skipped, if the database is missing. `pytest -m "not postgres"` leaves them out.
+production database with the migrations.
+[`tests/schema_before_migrations.sql`](tests/schema_before_migrations.sql) is the schema of a production database
+created by hand before the migrations, which the baseline migration must adopt unchanged. The CI sets
+`KRAKEN_TEST_POSTGRES_REQUIRED=1`, so that these tests fail instead of being skipped, if the database is missing.
+`pytest -m "not postgres"` leaves them out. The migrations are only covered by the tests against the database, so
+without one `pytest --cov` reports a coverage below 100 %.
 
 ## Versioning
 I use [SemVer](http://semver.org/) for versioning. For the versions available, see the

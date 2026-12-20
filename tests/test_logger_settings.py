@@ -9,7 +9,14 @@ from typing import Any
 
 import pytest
 
-from logger_settings import DatabaseSettings, LogSettings, MqttSettings, parse_log_level
+from logger_settings import (
+    DatabaseServerSettings,
+    DatabaseSettings,
+    LogSettings,
+    MigrationLoginSettings,
+    MqttSettings,
+    parse_log_level,
+)
 from settings_sources import FileSecretsSource, env_name, read_settings
 
 SAMPLE_DOTENV = Path(__file__).parent.parent / ".env.example"
@@ -21,6 +28,8 @@ REQUIRED_EXAMPLES = {
     "DATABASE_HOST": "database.example",
     "DATABASE_USER": "example-user",
     "DATABASE_PASSWORD": "example-password",
+    "MIGRATION_DATABASE_USER": "example-owner",
+    "MIGRATION_DATABASE_PASSWORD": "example-owner-password",
 }
 
 
@@ -36,10 +45,10 @@ def fixture_environment(monkeypatch, tmp_path) -> pytest.MonkeyPatch:
 
 
 def setting_fields() -> dict[str, tuple[Any, str]]:
-    """Return the settings of the logger by the names of their variables, as their class and field."""
+    """Return the settings of the logger and migrate.py by the names of their variables, as their class and field."""
     return {
         env_name(settings_cls, field): (settings_cls, field)
-        for settings_cls in (MqttSettings, DatabaseSettings, LogSettings)
+        for settings_cls in (MqttSettings, DatabaseSettings, LogSettings, MigrationLoginSettings)
         # pylint cannot infer the fields of a pydantic model
         for field in settings_cls.model_fields  # pylint: disable=not-an-iterable
     }
@@ -58,12 +67,14 @@ def test_the_names_of_the_variables():
         "MQTT_CLIENT_PASSWORD",
         "MQTT_CLIENT_USER",
         "MQTT_HOST",
+        "MIGRATION_DATABASE_USER",
+        "MIGRATION_DATABASE_PASSWORD",
     }
 
 
 @pytest.mark.skipif(not SAMPLE_DOTENV.exists(), reason=".env.example is not part of the Docker image")
 def test_the_example_lists_all_settings():
-    """.env.example lists every setting of the logger, and only those."""
+    """.env.example lists every setting of the logger and migrate.py, and only those."""
     example = SAMPLE_DOTENV.read_text(encoding="utf-8")
     listed = {match.group(1) for match in re.finditer(r"^#?([A-Z][A-Z0-9_]*)=", example, re.MULTILINE)}
     assert listed == set(setting_fields())
@@ -145,3 +156,26 @@ def test_parse_log_level(log_level, result):
     Test parsing the log level from a number or a string. Unknown log levels default to INFO.
     """
     assert parse_log_level(log_level) == result
+
+
+def test_the_settings_of_migrate_py(environment):
+    """
+    migrate.py connects to the server of the logger with its own login, which is never shown. The login of the logger
+    is not needed.
+    """
+    environment.setenv("DATABASE_HOST", "database.example:5433")
+    environment.setenv("DATABASE_NAME", "example_sensors")
+    environment.setenv("MIGRATION_DATABASE_USER", "example-owner")
+    environment.setenv("MIGRATION_DATABASE_PASSWORD", "hidden-pw")
+
+    login = read_settings(MigrationLoginSettings)
+    parameters = login.parameters(read_settings(DatabaseServerSettings))
+
+    assert "hidden-pw" not in repr(login)
+    assert parameters.model_dump() == {
+        "host": ("database.example", 5433),
+        "username": "example-owner",
+        "password": "hidden-pw",
+        "database": "example_sensors",
+        "command_timeout": 60,
+    }

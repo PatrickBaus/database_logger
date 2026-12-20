@@ -50,6 +50,7 @@ from paho.mqtt.reasoncodes import ReasonCode
 
 from _version import __version__
 from logger_settings import DatabaseSettings, LogSettings, MqttSettings
+from schema_migrations import SchemaVersionError, check_schema
 from settings_sources import SettingsError, load_settings, read_settings
 from typedefs import DatabaseParams, MQTTParams
 
@@ -588,6 +589,10 @@ class DatabaseLogger:
                         worker_name,
                         *database_config.host,
                     )
+                    # The logger only writes to a database with the schema of its version, and never changes it. It
+                    # checks again after each reconnect, the database may have been migrated in the meantime.
+                    with closed_connection_as_lost():
+                        await check_schema(conn)
                     # asyncpg does not raise an error, if the connection is lost while there is no query running, but
                     # it calls the termination listeners as soon as the connection is closed.
                     connection_lost = asyncio.get_running_loop().create_future()
@@ -626,6 +631,15 @@ class DatabaseLogger:
                             input_queue.task_done()
                         batch.clear()  # Get new events to publish
                         is_retry = False
+            except SchemaVersionError as exc:
+                # Wait for the database to be migrated by migrate.py, or for the logger to be updated. The events are
+                # kept until then.
+                self.__logger.error(
+                    "Refusing to write to the database '%s' at '%s:%i'. %s Retrying.",
+                    database_config.database,
+                    *database_config.host,
+                    exc,
+                )
             except asyncpg.exceptions.ConnectionDoesNotExistError as exc:
                 # The connection was lost during the handshake or while writing. asyncpg does not raise the error of the
                 # socket, but chains it. If the database sent an error before closing the connection, e.g. because it is

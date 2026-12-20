@@ -335,8 +335,8 @@ def test_run_reports_all_invalid_settings(environment, caplog):
             logging.CRITICAL,
             f"{CANNOT_START}\n"
             f"  MQTT_HOST: The host {INVALID_HOST} {MQTT_CREDENTIALS}\n"
-            "  DATABASE_USER: not set\n"
-            "  DATABASE_COMMAND_TIMEOUT: Input should be greater than 0",
+            "  DATABASE_COMMAND_TIMEOUT: Input should be greater than 0\n"
+            "  DATABASE_USER: not set",
         )
     ]
     assert "hunter2" not in caplog.text

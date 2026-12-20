@@ -1,7 +1,8 @@
--- The schema of the production database, that the tests run against, until the migrations of the logger create it.
+-- The schema of the production database before the migrations, which was created by hand. The baseline migration
+-- adopts such a database unchanged, see tests/test_baseline_migration.py.
 -- It is the output of `pg_dump --schema-only` without the settings of the session and without the objects, that
 -- TimescaleDB creates itself (the trigger ts_insert_blocker and the index sensor_data_time_idx).
--- tests/conftest.py applies it to an empty database with the timescaledb extension.
+-- tests/conftest.py applies it to an empty database with the timescaledb extension (fixture postgres_legacy_schema).
 
 CREATE TABLE sensor_data (
     "time" timestamp with time zone DEFAULT now() NOT NULL,

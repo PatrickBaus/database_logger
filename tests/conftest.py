@@ -6,11 +6,12 @@ import asyncio
 import os
 from collections.abc import Iterator
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
-from uuid import uuid4
 
 import asyncpg
 import pytest
+
+from schema_migrations import migrate
+from tests.helpers import POSTGRES_TIMEOUT, run_sql, temporary_database
 
 
 @pytest.fixture(name="sleep_delays")
@@ -41,14 +42,8 @@ def fixture_sleep_delays(monkeypatch) -> list[float]:
 POSTGRES_URI_VARIABLE = "KRAKEN_TEST_POSTGRES_URI"
 # Set to 1 by CI, so that the tests fail instead of being skipped, if the URI is missing
 POSTGRES_REQUIRED_VARIABLE = "KRAKEN_TEST_POSTGRES_REQUIRED"
-# The schema of the production database, see the file
-SCHEMA_FILE = Path(__file__).parent / "schema.sql"
-POSTGRES_TIMEOUT = 10  # in s
-
-
-def _with_database(uri: str, database: str) -> str:
-    """Return the URI with the database replaced."""
-    return urlunsplit(urlsplit(uri)._replace(path=f"/{database}"))
+# The schema of the production database before the migrations, created by hand, see the file
+LEGACY_SCHEMA_FILE = Path(__file__).parent / "schema_before_migrations.sql"
 
 
 async def _check_postgres(uri: str) -> None:
@@ -85,48 +80,39 @@ def postgres_database_fixture(postgres_uri: str) -> Iterator[str]:
     An empty database with a unique name of its own and the TimescaleDB extension, that is dropped after the test.
     Returns its URI. The tests run their own event loop, so they connect to it themselves.
     """
-    name = f"kraken_test_{uuid4().hex}"
-    uri = _with_database(postgres_uri, name)
-
-    async def create() -> None:
-        conn = await asyncpg.connect(postgres_uri, timeout=POSTGRES_TIMEOUT)
-        try:
-            await conn.execute(f'CREATE DATABASE "{name}"')
-        finally:
-            await conn.close()
-        conn = await asyncpg.connect(uri, timeout=POSTGRES_TIMEOUT)
-        try:
-            await conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb")
-        finally:
-            await conn.close()
-
-    async def drop() -> None:
-        conn = await asyncpg.connect(postgres_uri, timeout=POSTGRES_TIMEOUT)
-        try:
-            # FORCE: a test, that failed, may have left a connection open
-            await conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
-        finally:
-            await conn.close()
-
-    asyncio.run(create())
-    try:
+    with temporary_database(postgres_uri, timescaledb=True) as uri:
         yield uri
-    finally:
-        asyncio.run(drop())
+
+
+@pytest.fixture(name="postgres_plain_database")
+def postgres_plain_database_fixture(postgres_uri: str) -> Iterator[str]:
+    """Like `postgres_database`, but without the TimescaleDB extension, like a plain PostgreSQL server."""
+    with temporary_database(postgres_uri, timescaledb=False) as uri:
+        yield uri
 
 
 @pytest.fixture(name="postgres_schema")
 def postgres_schema_fixture(postgres_database: str) -> str:
-    """A database like `postgres_database` with the schema of the production database (tests/schema.sql)."""
+    """A database like `postgres_database`, migrated to the schema of this version of the logger by the migrations."""
 
     async def apply() -> None:
         conn = await asyncpg.connect(postgres_database, timeout=POSTGRES_TIMEOUT)
         try:
-            await conn.execute(SCHEMA_FILE.read_text(encoding="utf-8"))
+            await migrate(conn)
         finally:
             await conn.close()
 
     asyncio.run(apply())
+    return postgres_database
+
+
+@pytest.fixture(name="postgres_legacy_schema")
+def postgres_legacy_schema_fixture(postgres_database: str) -> str:
+    """
+    A database like `postgres_database` with the schema of the production database created by hand before the
+    migrations (tests/schema_before_migrations.sql). It has no migration log.
+    """
+    run_sql(postgres_database, LEGACY_SCHEMA_FILE.read_text(encoding="utf-8"))
     return postgres_database
 
 

@@ -1,7 +1,7 @@
 """
 Tests of the SQL statements of the logger against a real PostgreSQL with TimescaleDB and the schema of the production
-database (tests/schema.sql). The fake connection of tests/test_consumer.py only mimics them. These tests are skipped
-without a database, see "Tests" in the README.
+database, created by the migrations. The fake connection of tests/test_consumer.py only mimics them. These tests are
+skipped without a database, see "Tests" in the README.
 """
 
 import asyncio
@@ -9,11 +9,15 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import asyncpg
 
 from database_logger import MAX_BATCH_SIZE, POSTGRES_STMS, DatabaseLogger, DatabaseRow
+from schema_migrations import migrate
+from tests.helpers import run_sql, run_until
+from typedefs import DatabaseParams
 
 START = datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc)
 
@@ -263,3 +267,66 @@ def test_insert_events_retry(postgres_schema, caplog):
         (logging.DEBUG, f"Storing event: ({events[1]})."),
         (logging.DEBUG, f"Storing event: ({events[2]})."),
     ]
+
+
+def test_logger_waits_for_the_migration(postgres_legacy_schema, caplog):
+    """
+    Test that the consumer, with a login that has only the privileges the README lists, refuses to write to a database,
+    that was not migrated yet, and writes the events, once it was migrated. It can read the schema version, because the
+    migration log is readable by everybody.
+    """
+    uri = urlsplit(postgres_legacy_schema)
+    role = f"kraken_logger_{uuid4().hex}"
+    uuid = uuid4()
+    run_sql(
+        postgres_legacy_schema,
+        f"""
+        CREATE ROLE {role} LOGIN PASSWORD 'logger-test-password';
+        GRANT SELECT, INSERT ON sensor_data TO {role};
+        GRANT SELECT ON sensors TO {role};
+        INSERT INTO sensors (label, uuid) VALUES ('Lab 1 temperature', '{uuid}');
+        """,
+    )
+    config = DatabaseParams.model_validate(
+        {
+            "host": f"{uri.hostname}:{uri.port}",
+            "username": role,
+            "password": "logger-test-password",
+            "database": uri.path.lstrip("/"),
+        }
+    )
+
+    async def scenario() -> None:
+        queue: asyncio.Queue = asyncio.Queue()
+        queue.put_nowait(create_event(uuid, 0))
+
+        async def migrate_when_refused() -> None:
+            while "Refusing to write" not in caplog.text:
+                await asyncio.sleep(0.01)
+            conn = await asyncpg.connect(postgres_legacy_schema)
+            try:
+                await migrate(conn)
+            finally:
+                await conn.close()
+            await queue.join()
+
+        consumer = DatabaseLogger().mqtt_consumer(queue, config, "worker 0", reconnect_interval=0.1)
+        await run_until(consumer, migrate_when_refused())
+
+    try:
+        with caplog.at_level(logging.INFO, logger="database_logger"):
+            asyncio.run(scenario())
+        run(postgres_legacy_schema, lambda conn: check_stored(conn, 1))
+    finally:
+        run_sql(postgres_legacy_schema, f"DROP OWNED BY {role}; DROP ROLE {role};")
+
+    refusals = [record.getMessage() for record in caplog.records if "Refusing" in record.getMessage()]
+    assert refusals[0].startswith(
+        f"Refusing to write to the database '{config.database}' at '{uri.hostname}:{uri.port}'. The database was not"
+        " migrated yet"
+    )
+
+
+async def check_stored(conn: asyncpg.Connection, count: int) -> None:
+    """Check the number of rows stored."""
+    assert len(await stored_rows(conn)) == count

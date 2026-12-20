@@ -2,6 +2,9 @@
 Tests for the database consumer, that writes the events to the database.
 """
 
+# The tests share the fake database of this module
+# pylint: disable=too-many-lines
+
 import asyncio
 import logging
 from collections.abc import Callable
@@ -14,6 +17,7 @@ import pytest
 
 import database_logger
 from database_logger import POSTGRES_STMS, DatabaseLogger
+from schema_migrations import latest_migration
 from tests.helpers import run_until
 from typedefs import DatabaseParams
 
@@ -38,10 +42,25 @@ class FakeConnection:  # pylint: disable=too-many-instance-attributes
         Simulate a connection, that was lost while it was idle. asyncpg marks such a connection as closed.
     close_error: Exception, optional
         Raised when closing the connection, e.g. because the host does not answer.
+    schema: str or None, default=the last migration
+        The current migration of the migration log. None, if the database was migrated back to the initial schema.
+    has_log: bool, default=True
+        Set to `False` for a database, that was never migrated, i.e. without the migration log.
     """
 
-    def __init__(self, error: Exception | None = None, lost: bool = False, close_error: Exception | None = None):
+    # pylint: disable-next=too-many-arguments,too-many-positional-arguments
+    def __init__(
+        self,
+        error: Exception | None = None,
+        lost: bool = False,
+        close_error: Exception | None = None,
+        schema: str | None = latest_migration(),
+        has_log: bool = True,
+    ):
         self.batches: list[list[tuple]] = []
+        self.schema_checks = 0
+        self.__schema = schema
+        self.__has_log = has_log
         self.stored: set[tuple] = set()
         self.closed = False
         self.checks: list[float | None] = []  # The timeouts of the queries, that checked the connection
@@ -93,6 +112,16 @@ class FakeConnection:  # pylint: disable=too-many-instance-attributes
         if self.__error is not None:
             raise self.__error
         return "SELECT 1"
+
+    async def fetchrow(self, query: str) -> dict[str, str | None] | None:
+        """Return the current migration of the migration log, like the database."""
+        assert query == "SELECT name FROM schema_migrations WHERE is_current"
+        # A connection, that is `lost`, is lost after the check, while the consumer waits for events
+        assert not self.closed
+        self.schema_checks += 1
+        if not self.__has_log:
+            raise asyncpg.exceptions.UndefinedTableError('relation "schema_migrations" does not exist')
+        return {"name": self.__schema}
 
     async def fetch(self, statement, times, uuids, sids, values):
         """Store a batch of rows or reject all of them. Returns the rows, that were skipped, like the database."""
@@ -332,6 +361,82 @@ def test_consumer_writes_backlog_as_batch(monkeypatch, caplog):
         (logging.INFO, "Connecting consumer (worker 0) to database at 'database:5433'."),
         (logging.INFO, "Successfully connected consumer (worker 0) to database at 'database:5433'."),
     ]
+
+
+LATEST = latest_migration()
+MIGRATE_FORWARD = (
+    "Run `python3 migrate.py forward` with the migration login, see 'Migrations of the sensor data database' in the"
+    " README."
+)
+
+
+@pytest.mark.parametrize(
+    ["conn", "reason"],
+    [
+        [
+            FakeConnection(has_log=False),
+            f"The database was not migrated yet, but this version of the logger needs the schema {LATEST}.",
+        ],
+        [  # Migrated back with `migrate.py back initial`
+            FakeConnection(schema=None),
+            f"The database was not migrated yet, but this version of the logger needs the schema {LATEST}.",
+        ],
+        [
+            FakeConnection(schema="2026-01-01T000000Z_example"),
+            f"The database is at the schema 2026-01-01T000000Z_example, but this version of the logger needs the newer"
+            f" schema {LATEST}.",
+        ],
+    ],
+)
+def test_consumer_refuses_database_with_older_schema(conn, reason, monkeypatch, caplog):
+    """
+    Test that the consumer does not write to a database, that was not migrated to the schema of this version of the
+    logger, but tells to migrate it, and retries. The events are written, once the database was migrated.
+    """
+    monkeypatch.setattr("schema_migrations.migration_names", lambda _path: ["2026-01-01T000000Z_example", LATEST])
+    migrated = FakeConnection()
+
+    run_consumer(monkeypatch, FakeDatabase(conn, migrated), [create_event(0)])
+
+    assert not conn.batches and conn.closed
+    assert migrated.batches == [[create_row(0)]]
+    assert get_log(caplog) == [
+        (
+            logging.ERROR,
+            f"Refusing to write to the database 'sensors' at 'database:5433'. {reason} {MIGRATE_FORWARD} Retrying.",
+        )
+    ]
+
+
+def test_consumer_refuses_database_with_newer_schema(monkeypatch, caplog):
+    """
+    Test that the consumer does not write to a database, that was migrated by a newer version of the logger, but tells
+    to update the logger.
+    """
+    conn = FakeConnection(schema="2999-01-01T000000Z_unknown")
+
+    run_consumer(monkeypatch, FakeDatabase(conn, FakeConnection()), [create_event(0)])
+
+    assert not conn.batches
+    assert get_log(caplog) == [
+        (
+            logging.ERROR,
+            "Refusing to write to the database 'sensors' at 'database:5433'. The database was migrated to the schema"
+            f" 2999-01-01T000000Z_unknown, which is unknown to this version of the logger. It needs {LATEST}. The"
+            " database was probably migrated by a newer version. Update the logger. Retrying.",
+        )
+    ]
+
+
+def test_consumer_checks_schema_after_each_reconnect(monkeypatch):
+    """Test that the schema is checked on each connection, before writing to it."""
+    first = FakeConnection(lost=True)
+    second = FakeConnection()
+
+    run_consumer(monkeypatch, FakeDatabase(first, second), [create_event(0)])
+
+    assert (first.schema_checks, second.schema_checks) == (1, 1)
+    assert second.batches == [[create_row(0)]]
 
 
 def test_consumer_limits_batch_size(monkeypatch):
