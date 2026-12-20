@@ -48,7 +48,7 @@ def setting_fields() -> dict[str, tuple[Any, str]]:
 def test_the_names_of_the_variables():
     """The settings are read from the variables, that the logger has always used."""
     assert set(setting_fields()) == {
-        "APPLICATION_LOG_LEVEL",
+        "LOG_LEVEL",
         "DATABASE_COMMAND_TIMEOUT",
         "DATABASE_HOST",
         "DATABASE_NAME",
@@ -119,10 +119,10 @@ def test_the_passwords_are_never_shown(environment):
 )
 def test_the_log_level(log_level, result, environment):
     """
-    APPLICATION_LOG_LEVEL is a name or a number of a log level. Unknown log levels and an empty value give INFO.
+    LOG_LEVEL is a name or a number of a log level. Unknown log levels and an empty value give INFO.
     """
     if log_level is not None:
-        environment.setenv("APPLICATION_LOG_LEVEL", log_level)
+        environment.setenv("LOG_LEVEL", log_level)
 
     assert read_settings(LogSettings).log_level == result
 

@@ -195,10 +195,11 @@ all subscribers will receive a message exactly once. Using a custom client id en
 delivered as soon as a disconnected client comes back online. The broker will store the messages for the client until
 that happens. By default, a random client id is used and persistence is not enabled.
 
-### `APPLICATION_LOG_LEVEL`
+### `LOG_LEVEL`
 Changes the logging verbosity of the `Kraken logger`. The options are taken from the
 [Python logging](https://docs.python.org/3/library/logging.html#levels) module and can be set `DEBUG`, `INFO`, `WARNING`,
 `ERROR`, `CRITICAL`. The default log level is `INFO`. For more details see [Logging](#logging).
+The old name `APPLICATION_LOG_LEVEL` is no longer read. Rename it to `LOG_LEVEL`.
 
 ## Catching up after a reconnect
 If an [`MQTT_CLIENT_ID`](#mqtt_client_id) is set, the broker stores all messages while the `Kraken logger` is offline and

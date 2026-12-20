@@ -96,10 +96,8 @@ class DatabaseSettings(EnvSettings):
 
 class LogSettings(EnvSettings):
     """
-    The log level: APPLICATION_LOG_LEVEL, a name like "INFO" or a number. Anything else is INFO.
+    The log level: LOG_LEVEL, a name like "INFO" or a number. Anything else is INFO.
     """
-
-    model_config = SettingsConfigDict(env_prefix="APPLICATION_", title="APPLICATION_*")
 
     log_level: int = logging.INFO
 
