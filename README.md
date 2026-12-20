@@ -23,6 +23,7 @@ acquisition daemon. It can connect to an [MQTT](https://en.wikipedia.org/wiki/MQ
 - [RabbitMQ](#rabbitmq)
 - [Logging](#logging)
 - [Dependencies](#dependencies)
+- [Tests](#tests)
 - [Versioning](#versioning)
 - [Documentation](#documentation)
 - [Authors](#authors)
@@ -251,6 +252,37 @@ After changing the dependencies in `pyproject.toml` yourself, regenerate the fil
 python -m pip install --group lock
 scripts/update-requirements.sh
 ```
+
+## Tests
+Set up the dependencies like the [CI/CD pipeline](.github/workflows/ci.yml) does and run the tests with
+[pytest](https://docs.pytest.org/):
+
+```bash
+python3 -m pip install --require-hashes -r requirements.txt
+python3 -m pip install --group test --group version
+python3 -m setuptools_scm --force-write-version-files
+pytest --cov
+```
+
+Most tests replace the database with a fake connection. The tests marked `postgres`, e.g. of the SQL statements of the
+logger, need a real PostgreSQL server with the [TimescaleDB](https://www.timescale.com/) extension. Without one they are
+skipped. With [Docker](https://www.docker.com/),
+[`scripts/start-test-timescaledb.sh`](scripts/start-test-timescaledb.sh) builds
+[`tests/timescaledb/Dockerfile`](tests/timescaledb/Dockerfile), starts it on the loopback interface and prints its URI.
+The CI uses the same script, and Dependabot keeps the image of the Dockerfile up to date:
+
+```bash
+export KRAKEN_TEST_POSTGRES_URI="$(scripts/start-test-timescaledb.sh)"
+pytest --cov
+docker rm -f kraken-test-timescaledb
+```
+
+The data is kept in memory and lost, when the container is removed. Set `KRAKEN_TEST_POSTGRES_PORT` to use another port
+than 5432. Any other server with TimescaleDB works as well, e.g.
+`KRAKEN_TEST_POSTGRES_URI="postgresql://postgres:secret@127.0.0.1:5432/postgres"`, if the user may create databases.
+Each test gets a database of its own with a unique name, that is dropped afterwards. The tests create the schema of the
+production database from [`tests/schema.sql`](tests/schema.sql). The CI sets `KRAKEN_TEST_POSTGRES_REQUIRED=1`, so that
+these tests fail instead of being skipped, if the database is missing. `pytest -m "not postgres"` leaves them out.
 
 ## Versioning
 I use [SemVer](http://semver.org/) for versioning. For the versions available, see the

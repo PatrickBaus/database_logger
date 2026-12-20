@@ -78,6 +78,8 @@ jobs:
             case "${file}" in
               # This pipeline is tested by running it.
               .github/workflows/ci.yml) code=true ;;
+              # Starts the database of the tests
+              scripts/start-test-timescaledb.sh) code=true ;;
               # Documentation: only needs the documentation check.
               *.md|*.rst) docs=true ;;
               # Files that neither end up in the image (.dockerignore) nor are checked by the jobs below.
@@ -131,6 +133,16 @@ jobs:
     - name: Write _version.py
       run: |
         python3 -m setuptools_scm --force-write-version-files
+
+    # PostgreSQL with TimescaleDB for the tests against a real database, e.g. of the SQL statements of the logger. The
+    # tests fail instead of being skipped, if it is missing.
+    - name: Start PostgreSQL with TimescaleDB
+      run: |
+        uri="$(scripts/start-test-timescaledb.sh)"
+        {
+          echo "KRAKEN_TEST_POSTGRES_URI=${uri}"
+          echo "KRAKEN_TEST_POSTGRES_REQUIRED=1"
+        } >> "${GITHUB_ENV}"
 
     # --cov measures the coverage, and fails the tests if it is below `fail_under` in pyproject.toml. Some branches may
     # depend on the Python version, so this is checked for every version, not only by the workflow "Code Coverage".
