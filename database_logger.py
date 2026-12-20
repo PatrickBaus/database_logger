@@ -68,7 +68,9 @@ POSTGRES_STMS = {
             LEFT JOIN sensors ON sensors.uuid = data.uuid AND sensors.sensor_sid = data.sid AND sensors.enabled
         ), inserted AS (
             INSERT INTO sensor_data (time, sensor_id, value)
-            SELECT time, sensor_id, value FROM events WHERE sensor_id IS NOT NULL
+            -- Only the first event of a sensor and time in the batch, which the query below reports as stored
+            SELECT DISTINCT ON (sensor_id, time) time, sensor_id, value FROM events WHERE sensor_id IS NOT NULL
+            ORDER BY sensor_id, time, idx
             ON CONFLICT DO NOTHING
             RETURNING time, sensor_id
         )

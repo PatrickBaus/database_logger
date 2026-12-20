@@ -12,7 +12,6 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 import asyncpg
-import pytest
 
 from database_logger import MAX_BATCH_SIZE, POSTGRES_STMS, DatabaseLogger, DatabaseRow
 
@@ -110,11 +109,6 @@ def test_insert_data_reports_skipped_rows(postgres_schema):
     run(postgres_schema, scenario)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="The INSERT of insert_data has no order, so PostgreSQL may store a later duplicate of the batch than the "
-    "first one, which the statement reports as stored. Fixed by inserting only the first occurrence (DISTINCT ON).",
-)
 def test_insert_data_stores_the_first_duplicate(postgres_schema):
     """
     Test that the first of the rows of the same sensor and time in a batch is stored, because the statement reports
