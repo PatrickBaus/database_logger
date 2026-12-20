@@ -107,7 +107,7 @@ docs = [
     "blacken-docs~=1.21.0",
 ]
 lint = [
-    "mypy~=2.4.1",
+    "mypy~=2.5.0",
     "pylint~=4.2.0",
     "pylint-pydantic~=0.4.1",
 ]
