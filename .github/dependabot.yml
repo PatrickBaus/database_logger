@@ -26,7 +26,10 @@ updates:
       prefix: "[pip] "
 
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      # The PostgreSQL with TimescaleDB of the tests
+      - "/tests/timescaledb"
     schedule:
       interval: "daily"
     commit-message:
