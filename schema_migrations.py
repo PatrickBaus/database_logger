@@ -289,8 +289,12 @@ async def migration_lock(connection: asyncpg.Connection) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        if not connection.is_closed():
+        try:
             await connection.execute("SELECT pg_advisory_unlock($1)", LOCK_KEY)
+        except (asyncpg.exceptions.ConnectionDoesNotExistError, asyncpg.exceptions.InterfaceError):
+            # The connection was lost, and the database released the lock with the session. Whether asyncpg already
+            # knows, depends on when the reply of the server arrives, so the error is not checked beforehand.
+            pass
 
 
 async def _record(connection: asyncpg.Connection, name: str | None, direction: str) -> None:
