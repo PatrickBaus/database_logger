@@ -77,6 +77,8 @@ exclude_also = [
 markers = [
     # conftest.py reorders tests moving slow ones to the end of the list
     "slow",
+    # Tests, that run against a real PostgreSQL with TimescaleDB (KRAKEN_TEST_POSTGRES_URI). Set by tests/conftest.py.
+    "postgres",
 ]
 
 [build-system]

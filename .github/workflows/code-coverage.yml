@@ -51,6 +51,14 @@ jobs:
       # The logger is not installed as a package, so write _version.py explicitly
       - name: Write _version.py
         run: python3 -m setuptools_scm --force-write-version-files
+      # The tests against a real database, like in the CI/CD pipeline, so that the coverage is measured with them
+      - name: Start PostgreSQL with TimescaleDB
+        run: |
+          uri="$(scripts/start-test-timescaledb.sh)"
+          {
+            echo "KRAKEN_TEST_POSTGRES_URI=${uri}"
+            echo "KRAKEN_TEST_POSTGRES_REQUIRED=1"
+          } >> "${GITHUB_ENV}"
       # This creates the file .coverage. The settings (branch coverage, relative paths, source, omitted files) are in the
       # [tool.coverage] sections of pyproject.toml
       - name: Run tests with coverage
