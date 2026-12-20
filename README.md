@@ -71,8 +71,17 @@ server and the [PostgreSQL](https://www.postgresql.org/) server. For passwords, 
 [docker secrets](https://docs.docker.com/engine/swarm/secrets/) and
 the corresponding variable that ends with `_FILE`.
 
-If a mandatory variable is missing or a variable is not valid, the `Kraken logger` logs an error and exits with status
-`1`. It exits with status `0`, when it is stopped by a signal (`SIGTERM`, `SIGINT` or `SIGHUP`).
+Every setting is read from its environment variable, or from a `.env` file in the working directory, if the variable is
+not set. [`.env.example`](.env.example) lists all of them with their defaults; copy it with `cp .env.example .env` and
+uncomment what you need. `.env` is ignored by git and not copied into the Docker image. Any setting can also be read
+from a Docker secret file, whose path is given in the variable with the suffix `_FILE`, e.g.
+`DATABASE_PASSWORD_FILE=/run/secrets/database_logger_password`. The file is preferred over the variable. A file, that
+cannot be read, is ignored with a warning, and the variable without the suffix is used instead, if it is set. An empty
+value means "not set".
+
+The `Kraken logger` checks all settings, when it starts. If mandatory variables are missing or variables are not valid,
+it logs all of them at once, by their names and without their values, and exits with status `1`. It exits with status
+`0`, when it is stopped by a signal (`SIGTERM`, `SIGINT` or `SIGHUP`).
 
 ### `DATABASE_HOST`
 This variable defines the hostname of the [PostgreSQL](https://www.postgresql.org/) database. It is a mandatory parameter. The syntax is either
@@ -186,10 +195,11 @@ all subscribers will receive a message exactly once. Using a custom client id en
 delivered as soon as a disconnected client comes back online. The broker will store the messages for the client until
 that happens. By default, a random client id is used and persistence is not enabled.
 
-### `APPLICATION_LOG_LEVEL`
+### `LOG_LEVEL`
 Changes the logging verbosity of the `Kraken logger`. The options are taken from the
 [Python logging](https://docs.python.org/3/library/logging.html#levels) module and can be set `DEBUG`, `INFO`, `WARNING`,
 `ERROR`, `CRITICAL`. The default log level is `INFO`. For more details see [Logging](#logging).
+The old name `APPLICATION_LOG_LEVEL` is no longer read. Rename it to `LOG_LEVEL`.
 
 ## Catching up after a reconnect
 If an [`MQTT_CLIENT_ID`](#mqtt_client_id) is set, the broker stores all messages while the `Kraken logger` is offline and

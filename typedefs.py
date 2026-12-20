@@ -59,6 +59,67 @@ def parse_host(host: str, default_port: int, description: str, credential_settin
     )
 
 
+def parse_mqtt_hosts(value: str) -> list[tuple[str, int]]:
+    """
+    Parse the MQTT brokers, a single hostname:port string or a comma separated list of them (MQTT_HOST).
+
+    Parameters
+    ----------
+    value: str
+        Either a single hostname:port string or a comma separated list of hostname:port strings.
+
+    Returns
+    -------
+    list of tuple of str and int
+        A list of (hostname, port) tuples. The port defaults to 1883.
+
+    Raises
+    ------
+    ValueError
+        If a host is not valid. The message names the position of the host in the list, but not the host.
+    """
+    hosts = value.split(",")
+    result = []
+    for index, host in enumerate(hosts, start=1):
+        result.append(
+            parse_host(
+                host.strip(),
+                default_port=1883,
+                # Only report the host, that is wrong, not the whole list
+                description="The host" if len(hosts) == 1 else f"Host {index} of the list",
+                credential_settings="MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD",
+            )
+        )
+    return result
+
+
+def parse_database_host(value: str) -> tuple[str, int]:
+    """
+    Parse the database host, a single hostname:port string (DATABASE_HOST).
+
+    Parameters
+    ----------
+    value: str
+        A single hostname:port string.
+
+    Returns
+    -------
+    tuple of str and int
+        The hostname and the port. The port defaults to 5432.
+
+    Raises
+    ------
+    ValueError
+        If the host is not valid. The message does not contain the host.
+    """
+    return parse_host(
+        value,
+        default_port=5432,
+        description="The host",
+        credential_settings="DATABASE_USER and DATABASE_PASSWORD",
+    )
+
+
 class MQTTParams(BaseModel):
     """
     Parameters used to connect to the MQTT broker.
@@ -96,19 +157,7 @@ class MQTTParams(BaseModel):
         list of tuple of str and int
             A list of (hostname, port) tuples.
         """
-        hosts = value.split(",")
-        result = []
-        for index, host in enumerate(hosts, start=1):
-            result.append(
-                parse_host(
-                    host.strip(),
-                    default_port=1883,
-                    # Only report the host, that is wrong, not the whole list
-                    description="The host" if len(hosts) == 1 else f"Host {index} of the list",
-                    credential_settings="MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD",
-                )
-            )
-        return result
+        return parse_mqtt_hosts(value)
 
 
 class DatabaseParams(BaseModel):
@@ -151,9 +200,4 @@ class DatabaseParams(BaseModel):
         list of tuple of str and int
             A list of (hostname, port) tuples.
         """
-        return parse_host(
-            value,
-            default_port=5432,
-            description="The host",
-            credential_settings="DATABASE_USER and DATABASE_PASSWORD",
-        )
+        return parse_database_host(value)

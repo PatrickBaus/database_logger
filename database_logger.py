@@ -40,7 +40,6 @@ from uuid import UUID
 
 import aiomqtt
 import asyncpg
-from decouple import UndefinedValueError, config
 from paho.mqtt.client import (
     convert_connack_rc_to_reason_code,
     convert_disconnect_error_code_to_reason_code,
@@ -48,10 +47,11 @@ from paho.mqtt.client import (
 )
 from paho.mqtt.enums import ConnackCode, MQTTErrorCode
 from paho.mqtt.reasoncodes import ReasonCode
-from pydantic import ValidationError
 
 from _version import __version__
-from typedefs import DEFAULT_DATABASE_COMMAND_TIMEOUT, DatabaseParams, MQTTParams
+from logger_settings import DatabaseSettings, LogSettings, MqttSettings
+from settings_sources import SettingsError, load_settings, read_settings
+from typedefs import DatabaseParams, MQTTParams
 
 POSTGRES_STMS = {
     # Inserts a batch of events in a single round trip and returns the (1-based) position of every event, that was not
@@ -105,85 +105,8 @@ IDLE_CHECK_INTERVAL = 30
 # The time in seconds the database has to answer the check
 IDLE_CHECK_TIMEOUT = 10
 
-# The environment variables of the settings, that are validated. Used to report the settings, that are not valid.
-SETTING_NAMES = {
-    "MQTTParams": {
-        "hosts": "MQTT_HOST",
-        "identifier": "MQTT_CLIENT_ID",
-        "username": "MQTT_CLIENT_USER",
-        "password": "MQTT_CLIENT_PASSWORD",
-    },
-    "DatabaseParams": {
-        "host": "DATABASE_HOST",
-        "username": "DATABASE_USER",
-        "password": "DATABASE_PASSWORD",
-        "database": "DATABASE_NAME",
-        "command_timeout": "DATABASE_COMMAND_TIMEOUT",
-    },
-}
-
 # A row of the insert_data statement: (time, uuid, sid, value)
 DatabaseRow = tuple[datetime, UUID, int, "int | Decimal"]
-
-
-class SecretFileError(Exception):
-    """Raised, if the file, that a setting ending with '_FILE' points to, cannot be read."""
-
-
-def load_secret(name: str, *args, **kwargs) -> str:
-    """
-    Loads a sensitive parameter either from the environment variable or Docker secret file. See
-    https://docs.docker.com/engine/swarm/secrets/ for details. The env variable read for the file
-    path is automatically appended by '_FILE'. Using the name 'MY_SECRET', the secret is either read from 'MY_SECRET' or
-    the secret path is read from 'MY_SECRET_FILE'. In the latter case the secret is then read from  the file
-    'MY_SECRET_FILE'. The secret file is preferred over the env variable.
-
-    Parameters
-    ----------
-    name: str
-        The name of the env variable containing the secret or the file path.
-    Returns
-    -------
-    str:
-        The secret read either from the environment or secrets file.
-
-    Raises
-    ------
-    SecretFileError
-        If the path of the secrets file is empty or the file cannot be read. The message names the env variable, the
-        file, and the reason.
-    """
-    # Remove the default return value for testing against the secrets file, we will put it back later.
-    if "default" in kwargs:
-        has_default = True
-        default_value = kwargs.pop("default")
-    else:
-        has_default = False
-        default_value = None
-    try:
-        path = config(f"{name}_FILE", *args, **kwargs)
-    except UndefinedValueError:
-        pass
-    else:
-        if not path.strip():  # A path of blanks is a setting left empty, not the name of a file
-            raise SecretFileError(f"{name}_FILE: The path is empty.")
-        try:
-            with open(path, newline=None, mode="r", encoding="utf-8") as secret_file:
-                return secret_file.read().rstrip("\n")
-        except OSError as exc:
-            # An error raised while reading the file knows neither the file nor, in some cases, a description.
-            reason = exc.strerror or str(exc) or type(exc).__name__
-            raise SecretFileError(f"{name}_FILE: Cannot read '{path}': {reason}.") from None
-        except UnicodeDecodeError:
-            # Do not report the exception itself, because it contains a part of the secret.
-            raise SecretFileError(f"{name}_FILE: '{path}' is not a valid UTF-8 text file.") from None
-
-    if has_default:
-        kwargs["default"] = default_value
-    try:
-        return config(name, *args, **kwargs)
-    except UndefinedValueError:
-        raise UndefinedValueError(f"{name} not found. Declare it as env var or define a default value.") from None
 
 
 @contextmanager
@@ -775,37 +698,16 @@ class DatabaseLogger:
         for sig in signals:
             asyncio.get_running_loop().add_signal_handler(sig, lambda: asyncio.create_task(self.shutdown()))
 
-        # Read either environment variable, settings.ini or .env file
+        # Read the environment variables, the secret files (NAME_FILE) and the .env file
         try:
-            mqtt_config = MQTTParams(
-                hosts=config("MQTT_HOST"),
-                identifier=config("MQTT_CLIENT_ID", default=None),
-                username=load_secret("MQTT_CLIENT_USER", default=None),
-                password=load_secret("MQTT_CLIENT_PASSWORD", default=None),
-            )
-
-            database_config = DatabaseParams(
-                host=config("DATABASE_HOST"),
-                username=load_secret("DATABASE_USER"),
-                password=load_secret("DATABASE_PASSWORD"),
-                database=config("DATABASE_NAME", default="sensors"),
-                command_timeout=config("DATABASE_COMMAND_TIMEOUT", default=DEFAULT_DATABASE_COMMAND_TIMEOUT),
-            )
-        except UndefinedValueError as exc:
-            self.__logger.error("Environment variable undefined: %s", exc)
+            mqtt_settings, database_settings = load_settings(MqttSettings, DatabaseSettings)
+        except SettingsError as exc:
+            # Missing or invalid settings, all of them at once: there is nothing to retry. The message names the
+            # variables, but not their values, which might be secrets.
+            self.__logger.critical("Cannot start the Kraken logger. %s", exc)
             return 1
-        except SecretFileError as exc:
-            self.__logger.error("Environment variable invalid: %s", exc)
-            return 1
-        except ValidationError as exc:
-            # Do not log the exception itself, because it contains the value of the setting, which might be a secret.
-            for error in exc.errors(include_url=False, include_context=False, include_input=False):
-                self.__logger.error(
-                    "Environment variable invalid: %s: %s",
-                    SETTING_NAMES[exc.title][str(error["loc"][0])],
-                    error["msg"].removeprefix("Value error, "),
-                )
-            return 1
+        mqtt_config: MQTTParams = mqtt_settings.parameters()
+        database_config: DatabaseParams = database_settings.parameters()
 
         if mqtt_config.identifier is None:
             self.__logger.warning(
@@ -868,35 +770,18 @@ async def main() -> int:
         return 0
 
 
-def parse_log_level(log_level: int | str) -> int:
-    """
-    Parse an int or string, then return its standard log level definition.
-    Parameters
-    ----------
-    log_level: int or str
-        The log level. Either a string or a number.
-    Returns
-    -------
-    int
-        The log level as defined by the standard library. Returns logging.INFO as default
-    """
-    try:
-        level = int(log_level)
-    except ValueError:
-        # parse the string
-        level = logging.getLevelName(str(log_level).upper())
-    if isinstance(level, int):
-        return level
-    return logging.INFO  # default log level
+def configure_logging() -> None:
+    """Configure the log with the level of the settings (LOG_LEVEL)."""
+    logging.basicConfig(
+        format="%(asctime)s.%(msecs)03d %(levelname)-8s %(message)s",
+        level=read_settings(LogSettings).log_level,
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
 
 
 if __name__ == "__main__":
     # Report all mistakes managing asynchronous resources.
     warnings.simplefilter("always", ResourceWarning)
-    logging.basicConfig(
-        format="%(asctime)s.%(msecs)03d %(levelname)-8s %(message)s",
-        level=config("APPLICATION_LOG_LEVEL", default=logging.INFO, cast=parse_log_level),
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    configure_logging()
 
     sys.exit(asyncio.run(main(), debug=False))
