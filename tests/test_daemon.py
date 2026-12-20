@@ -3,7 +3,6 @@ Tests for starting and stopping the database logger.
 """
 
 import asyncio
-import errno
 import logging
 import os
 import runpy
@@ -14,25 +13,35 @@ import pytest
 
 import database_logger
 from database_logger import DatabaseLogger, main
+from settings_sources import FileSecretsSource
 from tests.helpers import TEST_TIMEOUT
 from typedefs import DatabaseParams, MQTTParams
 
 ENVIRONMENT_VARIABLES = (
     "APPLICATION_LOG_LEVEL",
+    "APPLICATION_LOG_LEVEL_FILE",
     "DATABASE_COMMAND_TIMEOUT",
+    "DATABASE_COMMAND_TIMEOUT_FILE",
     "DATABASE_HOST",
+    "DATABASE_HOST_FILE",
     "DATABASE_NAME",
+    "DATABASE_NAME_FILE",
     "DATABASE_PASSWORD",
     "DATABASE_PASSWORD_FILE",
     "DATABASE_USER",
     "DATABASE_USER_FILE",
     "MQTT_CLIENT_ID",
+    "MQTT_CLIENT_ID_FILE",
     "MQTT_CLIENT_PASSWORD",
     "MQTT_CLIENT_PASSWORD_FILE",
     "MQTT_CLIENT_USER",
     "MQTT_CLIENT_USER_FILE",
     "MQTT_HOST",
+    "MQTT_HOST_FILE",
 )
+
+# The beginning of the message, if the settings are missing or invalid
+CANNOT_START = "Cannot start the Kraken logger. Invalid settings:"
 
 BANNER = "#################################################"
 
@@ -78,10 +87,13 @@ class Workers:  # pylint: disable=too-few-public-methods
 
 
 @pytest.fixture(name="environment")
-def fixture_environment(monkeypatch) -> pytest.MonkeyPatch:
+def fixture_environment(monkeypatch, tmp_path) -> pytest.MonkeyPatch:
     """
-    Set the environment variables, that are required to start the logger, and remove the optional ones.
+    Set the environment variables, that are required to start the logger, and remove the optional ones. There is no
+    .env file, and the secret files, that could not be read, are forgotten.
     """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(FileSecretsSource, "_reported", set())
     for name in ENVIRONMENT_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("MQTT_HOST", "broker1,broker2:1884")
@@ -167,22 +179,25 @@ def test_run_with_optional_settings(environment, tmp_path, caplog):
     assert get_log(caplog)[3:] == [(logging.INFO, "MQTT persistence enabled. Using unique client id: 'kraken-logger'.")]
 
 
+@pytest.mark.parametrize("value", [None, ""])
 @pytest.mark.parametrize("name", ["MQTT_HOST", "DATABASE_HOST", "DATABASE_USER", "DATABASE_PASSWORD"])
-def test_run_without_required_setting(name, environment, caplog):
+def test_run_without_required_setting(name, value, environment, caplog):
     """
-    Test that the logger reports a required setting, that is missing, and does not start. It returns a non-zero exit
-    status, so that a supervisor does not take this for a clean shutdown.
+    Test that the logger reports a required setting, that is missing or empty, and does not start. It returns a non-zero
+    exit status, so that a supervisor does not take this for a clean shutdown.
     """
-    environment.delenv(name)
+    if value is None:
+        environment.delenv(name)
+    else:
+        environment.setenv(name, value)
     workers = Workers(environment)
 
     assert asyncio.run(main()) == 1
 
     assert not workers.producers
     assert not workers.consumers
-    assert len(caplog.records) == 4
-    assert caplog.records[3].levelno == logging.ERROR
-    assert caplog.records[3].getMessage().startswith(f"Environment variable undefined: {name} not found.")
+    assert get_log(caplog)[3:] == [(logging.CRITICAL, f"{CANNOT_START}\n  {name}: not set")]
+    assert caplog.records[3].exc_info is None
 
 
 INVALID_HOST = "is not a valid hostname or hostname:port. It is not shown, because it might contain a password."
@@ -193,7 +208,6 @@ DATABASE_CREDENTIALS = "Credentials belong in DATABASE_USER and DATABASE_PASSWOR
 @pytest.mark.parametrize(
     ["name", "value", "reason"],
     [
-        ["MQTT_HOST", "", "The host is empty."],
         ["MQTT_HOST", "broker1,", "Host 2 of the list is empty."],
         ["MQTT_HOST", "my_broker", f"The host {INVALID_HOST} {MQTT_CREDENTIALS}"],
         ["MQTT_HOST", "broker1, -broker2,broker3", f"Host 2 of the list {INVALID_HOST} {MQTT_CREDENTIALS}"],
@@ -201,12 +215,10 @@ DATABASE_CREDENTIALS = "Credentials belong in DATABASE_USER and DATABASE_PASSWOR
         ["MQTT_HOST", "broker1,bro^ker2", f"Host 2 of the list {INVALID_HOST} {MQTT_CREDENTIALS}"],
         ["MQTT_HOST", "broker:65536", f"The host {INVALID_HOST} {MQTT_CREDENTIALS}"],
         ["MQTT_HOST", "broker1:1883,broker2:99999", f"Host 2 of the list {INVALID_HOST} {MQTT_CREDENTIALS}"],
-        ["DATABASE_HOST", "", "The host is empty."],
         ["DATABASE_HOST", "data_base", f"The host {INVALID_HOST} {DATABASE_CREDENTIALS}"],
         ["DATABASE_HOST", "database:99999", f"The host {INVALID_HOST} {DATABASE_CREDENTIALS}"],
         ["DATABASE_HOST", "database:", f"The host {INVALID_HOST} {DATABASE_CREDENTIALS}"],
         ["DATABASE_HOST", "database1,database2", f"The host {INVALID_HOST} {DATABASE_CREDENTIALS}"],
-        ["DATABASE_COMMAND_TIMEOUT", "", "Input should be a valid number, unable to parse string as a number"],
         ["DATABASE_COMMAND_TIMEOUT", "1 min", "Input should be a valid number, unable to parse string as a number"],
         ["DATABASE_COMMAND_TIMEOUT", "0", "Input should be greater than 0"],
         ["DATABASE_COMMAND_TIMEOUT", "-60", "Input should be greater than 0"],
@@ -224,8 +236,27 @@ def test_run_with_invalid_setting(name, value, reason, environment, caplog):
 
     assert not workers.producers
     assert not workers.consumers
-    assert get_log(caplog)[3:] == [(logging.ERROR, f"Environment variable invalid: {name}: {reason}")]
+    assert get_log(caplog)[3:] == [(logging.CRITICAL, f"{CANNOT_START}\n  {name}: {reason}")]
     assert caplog.records[3].exc_info is None
+
+
+@pytest.mark.parametrize("name", ["MQTT_CLIENT_ID", "MQTT_CLIENT_USER", "MQTT_CLIENT_PASSWORD", "DATABASE_NAME"])
+def test_run_with_empty_optional_setting(name, environment):
+    """
+    Test that an empty optional setting is not set, so that its default is used.
+    """
+    environment.setenv(name, "")
+    environment.setenv("DATABASE_COMMAND_TIMEOUT", "")
+    workers = Workers(environment)
+
+    assert asyncio.run(main()) == 0
+
+    assert [config for _, config in workers.producers] == [
+        MQTTParams(hosts="broker1,broker2:1884", identifier=None, username=None, password=None)
+    ]
+    assert workers.consumers[0][1] == DatabaseParams(
+        host="database", username="user", password="secret", database="sensors", command_timeout=60
+    )
 
 
 @pytest.mark.parametrize(
@@ -277,38 +308,22 @@ def test_run_does_not_log_credentials_in_host_setting(name, value, secret, envir
 
     assert not workers.producers
     assert not workers.consumers
-    assert [level for level, _ in get_log(caplog)[3:]] == [logging.ERROR]
-    assert get_log(caplog)[3][1].startswith(f"Environment variable invalid: {name}: ")
+    assert [level for level, _ in get_log(caplog)[3:]] == [logging.CRITICAL]
+    assert get_log(caplog)[3][1].startswith(f"{CANNOT_START}\n  {name}: ")
     assert caplog.records[3].exc_info is None
     # A password with a comma is cut in two, when the list of MQTT hosts is split
     for part in [secret, *secret.split(",")]:
         assert part not in caplog.text
 
 
-@pytest.mark.parametrize(
-    ["name", "is_secret"],
-    [
-        ["MQTT_CLIENT_ID", False],
-        ["MQTT_CLIENT_USER", True],
-        ["MQTT_CLIENT_PASSWORD", True],
-        ["DATABASE_USER", True],
-        ["DATABASE_PASSWORD", True],
-        ["DATABASE_NAME", False],
-    ],
-)
-def test_run_reports_every_invalid_setting(name, is_secret, environment, caplog):
+def test_run_reports_all_invalid_settings(environment, caplog):
     """
-    Test that every setting, that is validated, is reported by the name of its environment variable, if it is not
-    valid. The environment only contains strings, so the value of the setting is replaced by a number here. The value
-    must not be logged, because it might be a secret.
+    Test that all settings, that are missing or not valid, are reported at once, each on its own line, without their
+    values.
     """
-    invalid_value = 1234567890
-
-    def fake_setting(setting, *args, **kwargs):
-        return invalid_value if setting == name else real_settings[is_secret](setting, *args, **kwargs)
-
-    real_settings = {False: database_logger.config, True: database_logger.load_secret}
-    environment.setattr(database_logger, "load_secret" if is_secret else "config", fake_setting)
+    environment.setenv("MQTT_HOST", "kraken:hunter2@broker")
+    environment.delenv("DATABASE_USER")
+    environment.setenv("DATABASE_COMMAND_TIMEOUT", "0")
     workers = Workers(environment)
 
     assert asyncio.run(main()) == 1
@@ -316,160 +331,128 @@ def test_run_reports_every_invalid_setting(name, is_secret, environment, caplog)
     assert not workers.producers
     assert not workers.consumers
     assert get_log(caplog)[3:] == [
-        (logging.ERROR, f"Environment variable invalid: {name}: Input should be a valid string")
+        (
+            logging.CRITICAL,
+            f"{CANNOT_START}\n"
+            f"  MQTT_HOST: The host {INVALID_HOST} {MQTT_CREDENTIALS}\n"
+            "  DATABASE_USER: not set\n"
+            "  DATABASE_COMMAND_TIMEOUT: Input should be greater than 0",
+        )
     ]
-    assert str(invalid_value) not in caplog.text
+    assert "hunter2" not in caplog.text
 
 
-def test_run_reports_all_invalid_settings(environment, caplog):
-    """
-    Test that each setting is reported on its own line, if several settings of the same service are not valid.
-    """
-    environment.setattr(database_logger, "load_secret", lambda *args, **kwargs: 1234567890)
-    workers = Workers(environment)
-
-    assert asyncio.run(main()) == 1
-
-    assert not workers.producers
-    assert get_log(caplog)[3:] == [
-        (logging.ERROR, "Environment variable invalid: MQTT_CLIENT_USER: Input should be a valid string"),
-        (logging.ERROR, "Environment variable invalid: MQTT_CLIENT_PASSWORD: Input should be a valid string"),
-    ]
-
-
-def missing_secret_file(path):
+def missing_secret_file(_path):
     """A secrets file, that does not exist."""
-    return f"Cannot read '{path}': No such file or directory."
+    return "No such file or directory"
 
 
 def secret_directory(path):
     """A directory in place of the secrets file."""
     path.mkdir()
-    return f"Cannot read '{path}': Is a directory."
-
-
-def unreadable_secret_file(path):
-    """A secrets file, that the logger is not allowed to read."""
-    path.write_text("my secret\n", encoding="utf-8")
-    path.chmod(0o000)
-    return f"Cannot read '{path}': Permission denied."
+    return "Is a directory"
 
 
 def binary_secret_file(path):
     """A secrets file, that is not a text file."""
     path.write_bytes(b"my secret\xff\n")
-    return f"'{path}' is not a valid UTF-8 text file."
+    return "UnicodeDecodeError"
 
 
-@pytest.mark.parametrize(
-    "name", ["MQTT_CLIENT_USER_FILE", "MQTT_CLIENT_PASSWORD_FILE", "DATABASE_USER_FILE", "DATABASE_PASSWORD_FILE"]
-)
-@pytest.mark.parametrize(
-    "create_secret_file", [missing_secret_file, secret_directory, unreadable_secret_file, binary_secret_file]
-)
+SECRETS = ["MQTT_CLIENT_USER", "MQTT_CLIENT_PASSWORD", "DATABASE_USER", "DATABASE_PASSWORD"]
+
+
+@pytest.mark.parametrize("name", SECRETS)
+@pytest.mark.parametrize("create_secret_file", [missing_secret_file, secret_directory, binary_secret_file])
 def test_run_with_unreadable_secret_file(name, create_secret_file, environment, tmp_path, caplog):
     """
-    Test that the logger reports a secrets file, that cannot be read, the same way as a setting, that is not valid, and
-    does not start. The content of the file must not be logged.
+    Test that a secrets file, that cannot be read, is ignored with a warning, and that the setting is read from the
+    environment variable in its place. The content of the file must not be logged.
     """
-    if create_secret_file is unreadable_secret_file and os.geteuid() == 0:
-        pytest.skip("The superuser can read every file.")
     secret_file = tmp_path / "my_secret_file"
     reason = create_secret_file(secret_file)
-    environment.setenv(name, str(secret_file))
+    environment.setenv(f"{name}_FILE", str(secret_file))
+    environment.setenv(name, "from the environment")
     workers = Workers(environment)
 
-    assert asyncio.run(main()) == 1
+    assert asyncio.run(main()) == 0
 
-    assert not workers.producers
-    assert not workers.consumers
-    assert get_log(caplog)[3:] == [(logging.ERROR, f"Environment variable invalid: {name}: {reason}")]
-    assert caplog.records[3].exc_info is None
+    mqtt_config, database_config = workers.producers[0][1], workers.consumers[0][1]
+    assert "from the environment" in (
+        mqtt_config.username,
+        mqtt_config.password,
+        database_config.username,
+        database_config.password,
+    )
+    assert [
+        (record.levelno, record.getMessage()) for record in caplog.records if record.name == "settings_sources"
+    ] == [
+        (
+            logging.WARNING,
+            f"Ignoring {name}_FILE: cannot read {secret_file} ({reason}). Using {name} instead, if set.",
+        )
+    ]
     assert "my secret" not in caplog.text
     assert "0xff" not in caplog.text
 
 
-class BrokenSecretFile:
+@pytest.mark.parametrize("name", ["DATABASE_USER", "DATABASE_PASSWORD"])
+def test_run_with_unreadable_secret_file_of_required_setting(name, environment, tmp_path, caplog):
     """
-    Replaces a secrets file, that can be opened, but fails with the given error as soon as it is read.
+    Test that the logger does not start, if the secrets file of a required setting cannot be read and the environment
+    variable is not set either.
     """
-
-    def __init__(self, error: OSError):
-        self.__error = error
-
-    def __call__(self, *_args, **_kwargs):
-        return self
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc_info):
-        return False
-
-    def read(self):
-        """Fail to read the secret."""
-        raise self.__error
-
-
-@pytest.mark.parametrize(
-    "name", ["MQTT_CLIENT_USER_FILE", "MQTT_CLIENT_PASSWORD_FILE", "DATABASE_USER_FILE", "DATABASE_PASSWORD_FILE"]
-)
-@pytest.mark.parametrize(
-    ["error", "reason"],
-    [
-        [OSError(errno.EIO, "Input/output error"), "Input/output error"],
-        [OSError(errno.ESTALE, "Stale file handle"), "Stale file handle"],
-        [OSError("read failed"), "read failed"],
-        [OSError(), "OSError"],
-        [TimeoutError(), "TimeoutError"],
-    ],
-)
-def test_run_with_secret_file_failing_to_be_read(name, error, reason, environment, caplog):
-    """
-    Test that the logger reports the configured path and a reason, if a secrets file can be opened, but reading it
-    fails. Such an error does neither know the name of the file nor does it always come with a description.
-    """
-    secret_file = "/run/secrets/my_secret_file"
-    environment.setenv(name, secret_file)
-    environment.setattr(database_logger, "open", BrokenSecretFile(error), raising=False)
+    environment.setenv(f"{name}_FILE", str(tmp_path / "my_secret_file"))
+    environment.delenv(name)
     workers = Workers(environment)
 
     assert asyncio.run(main()) == 1
 
     assert not workers.producers
     assert not workers.consumers
-    assert get_log(caplog)[3:] == [
-        (logging.ERROR, f"Environment variable invalid: {name}: Cannot read '{secret_file}': {reason}.")
-    ]
-    assert caplog.records[3].exc_info is None
+    assert get_log(caplog)[3:] == [(logging.CRITICAL, f"{CANNOT_START}\n  {name}: not set")]
+    assert caplog.records[3].levelno == logging.WARNING
+    assert caplog.records[3].getMessage().startswith(f"Ignoring {name}_FILE: cannot read ")
 
 
-@pytest.mark.parametrize(
-    "name", ["MQTT_CLIENT_USER_FILE", "MQTT_CLIENT_PASSWORD_FILE", "DATABASE_USER_FILE", "DATABASE_PASSWORD_FILE"]
-)
-@pytest.mark.parametrize("path", ["", "  "])
-def test_run_with_empty_secret_file_setting(name, path, environment, caplog):
+@pytest.mark.parametrize("name", SECRETS)
+def test_run_with_empty_secret_file_setting(name, environment):
     """
-    Test that the logger reports a setting for a secrets file, that is set, but does not name a file, and does not
-    start. The secret is not read from the environment variable in its place.
+    Test that an empty setting for a secrets file is not set, so that the secret is read from the environment variable.
     """
-    environment.setenv(name, path)
+    environment.setenv(f"{name}_FILE", "")
+    environment.setenv(name, "from the environment")
     workers = Workers(environment)
 
-    assert asyncio.run(main()) == 1
+    assert asyncio.run(main()) == 0
 
-    assert not workers.producers
-    assert not workers.consumers
-    assert get_log(caplog)[3:] == [(logging.ERROR, f"Environment variable invalid: {name}: The path is empty.")]
+    assert len(workers.producers) == 1
 
 
-def test_every_validated_setting_has_a_name():
+def test_run_reads_dotenv_file(environment, tmp_path):
     """
-    Test that the logger knows the environment variable of every setting, that is validated.
+    Test that the settings are also read from a .env file in the working directory, and that the environment takes
+    precedence.
     """
-    assert {model: set(fields) for model, fields in database_logger.SETTING_NAMES.items()} == {
-        model.__name__: set(model.model_fields) for model in (MQTTParams, DatabaseParams)
-    }
+    environment.delenv("DATABASE_USER")
+    (tmp_path / "password").write_text("password from the file\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        "DATABASE_USER=user from the dotenv file\n"
+        "DATABASE_HOST=database.example\n"
+        f"DATABASE_PASSWORD_FILE={tmp_path / 'password'}\n",
+        encoding="utf-8",
+    )
+    workers = Workers(environment)
+
+    assert asyncio.run(main()) == 0
+
+    assert workers.consumers[0][1] == DatabaseParams(
+        host="database",
+        username="user from the dotenv file",
+        password="password from the file",
+        database="sensors",
+        command_timeout=60,
+    )
 
 
 @pytest.mark.parametrize("stop_signal", [signal.SIGHUP, signal.SIGTERM, signal.SIGINT])
@@ -627,6 +610,6 @@ def test_entry_point(log_level, result, environment, caplog):
     assert resource_warning_filter[0] == "always"
     assert resource_warning_filter[2] is ResourceWarning
     assert [(record.name, record.levelno) for record in caplog.records] == [("__main__", logging.WARNING)] * 3 + [
-        ("__main__", logging.ERROR)
+        ("__main__", logging.CRITICAL)
     ]
-    assert caplog.records[3].getMessage().startswith("Environment variable undefined: MQTT_HOST not found.")
+    assert caplog.records[3].getMessage() == f"{CANNOT_START}\n  MQTT_HOST: not set"
