@@ -84,7 +84,9 @@ def temporary_database(postgres_uri: str, timescaledb: bool) -> Iterator[str]:
     async def create() -> None:
         conn = await asyncpg.connect(postgres_uri, timeout=POSTGRES_TIMEOUT)
         try:
-            await conn.execute(f'CREATE DATABASE "{name}"')
+            # From template0: the TimescaleDB image installs the extension in template1, so a database copied from it
+            # would always have TimescaleDB
+            await conn.execute(f'CREATE DATABASE "{name}" TEMPLATE template0')
         finally:
             await conn.close()
         if timescaledb:
