@@ -1,6 +1,6 @@
 """
-Make the label unique among the enabled sensors: `sensors_enabled_label_key`. Grafana looks a sensor up by its label.
-A disabled sensor keeps its label, e.g. one, that was replaced by a new sensor with the same label, so that the data of
+Make the label unique among the enabled sensors: `sensors_enabled_label_key`, so that a label finds one sensor, that
+writes data. A disabled sensor keeps its label, e.g. one, that was replaced by a new sensor with the same label, so that the data of
 both can be shown as one series.
 
 If enabled sensors share a label, the migration fails and lists them. Disable or rename them first.
