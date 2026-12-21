@@ -16,7 +16,7 @@ import database_logger
 from database_logger import DatabaseLogger
 from schema_migrations import MigrationError, check_schema, current_migration, latest_migration, migrate
 from settings_sources import FileSecretsSource
-from tests.helpers import ADD_GADGETS, ADD_LABEL, gadget_migrations, run_with_connection, with_login, write_migration
+from tests.helpers import ADD_GADGETS, ADD_LABEL, gadget_migrations, run_with_connection, write_migration
 from tests.test_daemon import ENVIRONMENT_VARIABLES, Workers
 from typedefs import DatabaseParams
 
@@ -229,18 +229,54 @@ def test_a_disabled_migration_does_not_stop_the_logger(monkeypatch, postgres_dat
     run_with_connection(postgres_database, lambda conn: check_schema(conn, path))
 
 
-def test_a_rejected_login_stops_the_logger(postgres_database, caplog):
-    """A login, that the database rejects, needs a change of the settings. The logger stops."""
-    login = login_of(with_login(postgres_database, "postgres", "wrong-password"))
+def test_a_rejected_login_is_retried(monkeypatch, postgres_database, sleep_delays, caplog):
+    """
+    A login, that the database rejects, needs a change of the database or of the settings. Like Kraken, the logger logs
+    it once and tries again every 5 s, until the login works.
+    """
+    login = login_of(postgres_database)
+    host = f"{login.host[0]}:{login.host[1]}"
+    real_connect = asyncpg.connect
+    attempts = []
+
+    async def connect(**kwargs):
+        attempts.append(kwargs)
+        if len(attempts) <= 3:
+            # The real error of a wrong password, as asyncpg raises it
+            return await real_connect(**(kwargs | {"password": "wrong-password"}))
+        return await real_connect(**kwargs)
+
+    monkeypatch.setattr(asyncpg, "connect", connect)
+
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(DatabaseLogger().migrate_database(login))
+    monkeypatch.undo()  # The tests connect with asyncpg as well
+
+    assert len(attempts) == 4
+    assert get_log(caplog)[:2] == [
+        connecting(login),
+        (
+            logging.ERROR,
+            f"The database ({host}) rejected the login: password authentication failed for user"
+            f' "{login.username}". Check MIGRATION_DATABASE_USER and MIGRATION_DATABASE_PASSWORD. Retrying every 5 s.',
+        ),
+    ]
+    assert not any("rejected the login" in message for _, message in get_log(caplog)[2:])
+    assert sleep_delays[0] == 0 and sleep_delays[1:] == [pytest.approx(5, abs=0.5)] * 3
+    assert run_with_connection(postgres_database, current_migration) == latest_migration()
+
+
+def test_a_missing_database_stops_the_logger(postgres_database, caplog):
+    """An error of the database, that is not about the login, e.g. a database, that does not exist, stops the logger."""
+    login = login_of(postgres_database).model_copy(update={"database": "kraken_test_missing_database"})
 
     assert not asyncio.run(DatabaseLogger().migrate_database(login))
 
     assert get_log(caplog) == [
         (
             logging.CRITICAL,
-            f"Cannot start the Kraken logger. The database ({login.host[0]}:{login.host[1]}) rejected the login:"
-            ' password authentication failed for user "postgres". Check MIGRATION_DATABASE_USER and'
-            " MIGRATION_DATABASE_PASSWORD.",
+            f"Cannot start the Kraken logger. Database ({login.host[0]}:{login.host[1]}) error: database"
+            ' "kraken_test_missing_database" does not exist.',
         )
     ]
 
