@@ -13,7 +13,7 @@ import pytest
 
 import database_logger
 from database_logger import DatabaseLogger
-from schema_migrations import latest_migration
+from schema_migrations import Migration, latest_migration
 from tests.fake_database import SENSOR_UUID, FakeConnection, FakeDatabase
 from tests.helpers import run_until
 from typedefs import DatabaseParams
@@ -220,6 +220,12 @@ def test_consumer_writes_backlog_as_batch(monkeypatch, caplog):
 
 
 LATEST = latest_migration()
+
+
+async def no_step(_connection) -> None:
+    """A step of a migration, that does nothing."""
+
+
 MIGRATE_FORWARD = (
     "Run `python3 migrate.py forward` with the migration login, see 'Migrations of the sensor data database' in the"
     " README."
@@ -249,7 +255,10 @@ def test_consumer_refuses_database_with_older_schema(conn, reason, monkeypatch, 
     Test that the consumer does not write to a database, that was not migrated to the schema of this version of the
     logger, but tells to migrate it, and retries. The events are written, once the database was migrated.
     """
-    monkeypatch.setattr("schema_migrations.migration_names", lambda _path: ["2026-01-01T000000Z_example", LATEST])
+    example = Migration(name="2026-01-01T000000Z_example", forward=no_step, backward=no_step)
+    monkeypatch.setattr(
+        "schema_migrations.load_migrations", lambda _path: [example, Migration(LATEST, no_step, no_step)]
+    )
     migrated = FakeConnection()
 
     run_consumer(monkeypatch, FakeDatabase(conn, migrated), [create_event(0)])

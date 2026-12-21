@@ -308,3 +308,58 @@ def test_a_dry_run_that_finds_an_issue(monkeypatch, tmp_path, caplog):
         "Dry run: Migrating forward 2026-01-01T000000Z_broken would fail: ValueError: x. Nothing was changed."
     ]
     assert not any(record.exc_info for record in caplog.records)
+
+
+@pytest.mark.usefixtures("database_environment")
+def test_disabled_migrations(monkeypatch, tmp_path, capsys, caplog):
+    """
+    `status` lists the pending migrations, that are not enabled yet. `forward` applies the enabled ones and succeeds,
+    even if the dry run of the disabled ones finds an issue, which it logs.
+    """
+    write_migration(tmp_path, "2026-01-01T000000Z_first")
+    write_migration(tmp_path, "2026-01-02T000000Z_second", "ENABLED = False")
+    write_migration(
+        tmp_path,
+        "2026-01-03T000000Z_third",
+        "ENABLED = False\n\nasync def forward(connection):\n    raise ValueError('x')\n",
+    )
+    monkeypatch.setattr(migrate, "MIGRATIONS_PATH", tmp_path)
+
+    assert migrate.main(["status"]) == 0
+    assert capsys.readouterr().out == (
+        "The sensor data database is at: initial\n"
+        "This version of the logger uses: 2026-01-01T000000Z_first\n"
+        "Pending, but not enabled yet: 2026-01-02T000000Z_second\n"
+        "Pending, but not enabled yet: 2026-01-03T000000Z_third\n"
+    )
+
+    assert migrate.main(["forward"]) == 0
+    assert errors(caplog) == [
+        "Dry run: Migrating forward 2026-01-03T000000Z_third would fail: ValueError: x. Nothing was changed. Fix the"
+        " issue before the migration is enabled."
+    ]
+
+    assert migrate.main(["status"]) == 0
+    assert capsys.readouterr().out.splitlines()[2:] == [
+        "Pending, but not enabled yet: 2026-01-02T000000Z_second",
+        "Pending, but not enabled yet: 2026-01-03T000000Z_third",
+    ]
+
+
+@pytest.mark.usefixtures("database_environment")
+def test_status_of_a_database_at_a_disabled_migration(monkeypatch, tmp_path, capsys):
+    """A disabled migration, that a newer version applied, is not pending."""
+    write_migration(tmp_path, "2026-01-01T000000Z_first")
+    write_migration(tmp_path, "2026-01-02T000000Z_second")
+    monkeypatch.setattr(migrate, "MIGRATIONS_PATH", tmp_path)
+    assert migrate.main(["forward"]) == 0
+    write_migration(tmp_path, "2026-01-02T000000Z_second", "ENABLED = False")
+    write_migration(tmp_path, "2026-01-03T000000Z_third", "ENABLED = False")
+
+    assert migrate.main(["status"]) == 0
+
+    assert capsys.readouterr().out == (
+        "The sensor data database is at: 2026-01-02T000000Z_second\n"
+        "This version of the logger uses: 2026-01-01T000000Z_first\n"
+        "Pending, but not enabled yet: 2026-01-03T000000Z_third\n"
+    )

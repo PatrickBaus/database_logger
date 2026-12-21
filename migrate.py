@@ -10,6 +10,9 @@ version of the logger:
     python3 migrate.py back <migration>   # Undo the migrations after <migration>
     python3 migrate.py back initial       # Undo all migrations
 
+`forward` applies the enabled migrations only. The ones shipped disabled (ENABLED = False in their module) are listed
+by `status` and checked by a dry run after `forward`, that only logs the issues. `forward --dry-run` checks all of them.
+
 It connects to the database of the logger (DATABASE_HOST, DATABASE_NAME) with the login, that owns the schema
 (MIGRATION_DATABASE_USER, MIGRATION_DATABASE_PASSWORD), read like the settings of the logger.
 """
@@ -26,6 +29,7 @@ from schema_migrations import (
     MIGRATIONS_PATH,
     MigrationError,
     current_migration,
+    disabled_migrations,
     latest_migration,
     migrate,
     migrate_back,
@@ -105,8 +109,13 @@ async def run(arguments: argparse.Namespace, parameters: DatabaseParams) -> None
     )
     try:
         if arguments.command == "status":
-            print(f"The sensor data database is at: {await current_migration(connection) or INITIAL}")
+            current = await current_migration(connection)
+            print(f"The sensor data database is at: {current or INITIAL}")
             print(f"This version of the logger uses: {latest_migration(MIGRATIONS_PATH) or INITIAL}")
+            # The names start with the time, so they sort in the order the migrations are applied
+            for name in disabled_migrations(MIGRATIONS_PATH):
+                if current is None or name > current:
+                    print(f"Pending, but not enabled yet: {name}")
         elif arguments.command == "forward":
             await migrate(connection, path=MIGRATIONS_PATH, dry_run=arguments.dry_run)
         else:

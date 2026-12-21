@@ -10,6 +10,11 @@ database" in the README.
 # pylint: disable=invalid-name,unused-argument
 import asyncpg
 
+# False ships the migration disabled: it is not applied yet, and the logger keeps using the schema before it. Instead, a
+# warning says, that it is pending, and a dry run of it logs the issues it finds. Enable it in a later release. A
+# disabled migration must not be followed by an enabled one.
+ENABLED = True
+
 
 async def forward(connection: asyncpg.Connection) -> None:
     """Migrate the database to the new schema. The runner has opened a transaction on the connection."""

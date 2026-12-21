@@ -24,6 +24,11 @@ time. The database releases it, if the connection is lost.
 
 A dry run (`migrate.py forward --dry-run`, `back --dry-run`) runs the migrations in a single transaction, that is
 aborted, and reports the issues they find, without changing the database, see `_dry_run()`.
+
+A release can ship a migration disabled, by setting `ENABLED = False` in its module. It is not applied, and the logger
+keeps using the schema of the last enabled migration. Instead, `migrate()` warns, that the migration is pending, and
+runs a dry run of it, that only logs the issues it finds. A later release enables it. The migrations are applied in
+order, so a disabled migration must not be followed by an enabled one.
 """
 
 import importlib.util
@@ -82,6 +87,8 @@ class Migration:
     backward: Callable[[asyncpg.Connection], Awaitable[None]]
     after_forward: Callable[[asyncpg.Connection], Awaitable[None]] | None = None
     after_backward: Callable[[asyncpg.Connection], Awaitable[None]] | None = None
+    # False, if the module sets ENABLED = False: the migration is shipped, but not applied yet
+    enabled: bool = True
 
 
 def _is_migration_name(name: str) -> bool:
@@ -145,7 +152,7 @@ def load_migration(path: Path, name: str) -> Migration:
     Raises
     ------
     MigrationError
-        If the module does not define the migration functions
+        If the module does not define the migration functions, or ENABLED is not a bool
     """
     spec = importlib.util.spec_from_file_location(f"kraken_migrations.{name}", path / f"{name}.py")
     assert spec is not None and spec.loader is not None
@@ -160,12 +167,16 @@ def load_migration(path: Path, name: str) -> Migration:
             raise MigrationError(f"The migration {name} does not define the coroutine function {function_name}().")
         return value
 
+    enabled = getattr(module, "ENABLED", True)
+    if not isinstance(enabled, bool):
+        raise MigrationError(f"The migration {name} sets ENABLED to {enabled!r}, but it must be True or False.")
     return Migration(
         name=name,
         forward=function("forward", True),
         backward=function("backward", True),
         after_forward=function("after_forward", False),
         after_backward=function("after_backward", False),
+        enabled=enabled,
     )
 
 
@@ -186,14 +197,22 @@ def load_migrations(path: Path = MIGRATIONS_PATH) -> list[Migration]:
     Raises
     ------
     MigrationError
-        If the name of a module is invalid or a module does not define the migration functions
+        If the name of a module is invalid, a module does not define the migration functions, or an enabled migration
+        follows a disabled one
     """
-    return [load_migration(path, name) for name in migration_names(path)]
+    migrations = [load_migration(path, name) for name in migration_names(path)]
+    for previous, migration in zip(migrations, migrations[1:]):
+        if migration.enabled and not previous.enabled:
+            raise MigrationError(
+                f"The migration {migration.name} is enabled, but follows the disabled migration {previous.name}. The"
+                f" migrations are applied in order, so enable {previous.name} as well, or disable {migration.name}."
+            )
+    return migrations
 
 
 def latest_migration(path: Path = MIGRATIONS_PATH) -> str | None:
     """
-    Return the name of the last migration of this version of the logger, i.e. the schema version it writes to.
+    Return the name of the last enabled migration of this version of the logger, i.e. the schema version it writes to.
 
     Parameters
     ----------
@@ -203,10 +222,37 @@ def latest_migration(path: Path = MIGRATIONS_PATH) -> str | None:
     Returns
     -------
     str or None
-        The name of the last migration, or None if there are no migrations
+        The name of the last enabled migration, or None if there are none
+
+    Raises
+    ------
+    MigrationError
+        If the migrations cannot be loaded, see `load_migrations()`
     """
-    names = migration_names(path)
-    return names[-1] if names else None
+    enabled = [migration.name for migration in load_migrations(path) if migration.enabled]
+    return enabled[-1] if enabled else None
+
+
+def disabled_migrations(path: Path = MIGRATIONS_PATH) -> list[str]:
+    """
+    Return the names of the migrations, that this version of the logger ships disabled, in the order they are applied.
+
+    Parameters
+    ----------
+    path: Path
+        The directory of the migration modules
+
+    Returns
+    -------
+    list of str
+        The names of the disabled migrations
+
+    Raises
+    ------
+    MigrationError
+        If the migrations cannot be loaded, see `load_migrations()`
+    """
+    return [migration.name for migration in load_migrations(path) if not migration.enabled]
 
 
 async def current_migration(connection: asyncpg.Connection) -> str | None:
@@ -234,8 +280,8 @@ async def current_migration(connection: asyncpg.Connection) -> str | None:
 
 async def check_schema(connection: asyncpg.Connection, path: Path = MIGRATIONS_PATH) -> None:
     """
-    Make sure, that the database is at the schema of this version of the logger, i.e. at its last migration. The
-    logger does not write to a database with another schema, nor does it change the schema itself.
+    Make sure, that the database is at the schema of this version of the logger, i.e. at its last enabled migration.
+    The logger does not write to a database with another schema.
 
     Parameters
     ----------
@@ -248,27 +294,36 @@ async def check_schema(connection: asyncpg.Connection, path: Path = MIGRATIONS_P
     ------
     SchemaVersionError
         If the database is at another schema. The message tells what to do.
+    MigrationError
+        If the migrations cannot be loaded, see `load_migrations()`
     """
-    names = migration_names(path)
-    expected = names[-1]
+    names = [migration.name for migration in load_migrations(path)]
+    expected = latest_migration(path)
     current = await current_migration(connection)
     if current == expected:
         return
+    needed = expected or "the initial schema"
     if current is None:
         raise SchemaVersionError(
-            f"The database was not migrated yet, but this version of the logger needs the schema {expected}. Run"
+            f"The database was not migrated yet, but this version of the logger needs the schema {needed}. Run"
             " `python3 migrate.py forward` with the migration login, see 'Migrations of the sensor data database' in"
             " the README."
         )
-    if current in names:
+    if current not in names:
         raise SchemaVersionError(
-            f"The database is at the schema {current}, but this version of the logger needs the newer schema"
-            f" {expected}. Run `python3 migrate.py forward` with the migration login, see 'Migrations of the sensor"
-            " data database' in the README."
+            f"The database was migrated to the schema {current}, which is unknown to this version of the logger. It"
+            f" needs {needed}. The database was probably migrated by a newer version. Update the logger."
+        )
+    if expected is None or names.index(current) > names.index(expected):
+        raise SchemaVersionError(
+            f"The database was migrated to the schema {current}, which this version of the logger does not enable yet."
+            f" It needs {needed}. The database was probably migrated by a newer version. Update the logger, or migrate"
+            f" the database back with `python3 migrate.py back {expected or 'initial'}`."
         )
     raise SchemaVersionError(
-        f"The database was migrated to the schema {current}, which is unknown to this version of the logger. It needs"
-        f" {expected}. The database was probably migrated by a newer version. Update the logger."
+        f"The database is at the schema {current}, but this version of the logger needs the newer schema {needed}."
+        " Run `python3 migrate.py forward` with the migration login, see 'Migrations of the sensor data database' in"
+        " the README."
     )
 
 
@@ -423,10 +478,29 @@ async def _prepare(connection: asyncpg.Connection, migrations: list[Migration]) 
     return _position(migrations, await current_migration(connection))
 
 
+async def _dry_run_disabled(connection: asyncpg.Connection, pending: list[Migration]) -> None:
+    """
+    Warn, that the disabled migrations are pending, and run a dry run of them. Its issues are only logged: the database
+    stays at the last enabled migration either way.
+    """
+    logger = logging.getLogger(__name__)
+    for migration in pending:
+        logger.warning(
+            "The migration %s is pending, but not enabled in this version of the logger yet. Running a dry run of it.",
+            migration.name,
+        )
+    try:
+        await _dry_run(connection, [(migration, False) for migration in pending])
+    except MigrationError as exc:
+        logger.error("%s Fix the issue before the migration is enabled.", exc)
+
+
 async def migrate(connection: asyncpg.Connection, *, path: Path = MIGRATIONS_PATH, dry_run: bool = False) -> None:
     """
-    Apply the migrations, that were not applied to the database yet, in the order of their names. Each migration runs
-    in a transaction of its own, so a migration, that fails, leaves the database at the previous migration.
+    Apply the enabled migrations, that were not applied to the database yet, in the order of their names. Each
+    migration runs in a transaction of its own, so a migration, that fails, leaves the database at the previous
+    migration. Then warn about the disabled migrations, that are pending, and run a dry run of them, that only logs the
+    issues it finds.
 
     Parameters
     ----------
@@ -435,16 +509,18 @@ async def migrate(connection: asyncpg.Connection, *, path: Path = MIGRATIONS_PAT
     path: Path
         The directory of the migration modules
     dry_run: bool
-        Only check, whether the migrations would succeed, and log the issues, without changing the database. See
-        `_dry_run()`.
+        Only check, whether the pending migrations, enabled or not, would succeed, and log the issues, without changing
+        the database. See `_dry_run()`.
 
     Raises
     ------
     MigrationError
-        If the database was migrated by a newer version of the logger, or if a migration fails
+        If the database was migrated by a newer version of the logger, or if an enabled migration fails. Not, if the
+        dry run of the disabled migrations finds an issue, unless `dry_run` is set.
     """
     logger = logging.getLogger(__name__)
     migrations = load_migrations(path)
+    enabled = [migration for migration in migrations if migration.enabled]
     if dry_run:
         applied = _position(migrations, await current_migration(connection))
         if applied == len(migrations):
@@ -454,17 +530,25 @@ async def migrate(connection: asyncpg.Connection, *, path: Path = MIGRATIONS_PAT
         return
     async with migration_lock(connection):
         applied = await _prepare(connection, migrations)
+        if applied > len(enabled):
+            raise MigrationError(
+                f"The sensor data database is at {migrations[applied - 1].name}, which this version of the logger does"
+                " not enable yet. It was probably migrated by a newer version. Update the logger, or migrate the"
+                f" database back with `python3 migrate.py back {enabled[-1].name if enabled else 'initial'}`."
+            )
         if applied > 0:
             current = migrations[applied - 1]
             if current.after_forward is not None:
                 # Finish the current migration, in case migrate.py was interrupted after its transaction was committed
                 await _run_after(connection, current, current.after_forward, "forward")
-        if applied == len(migrations):
+        if applied == len(enabled):
             logger.info("The sensor data database is up to date.")
-            return
-        for migration in migrations[applied:]:
-            await _run_step(connection, migration, backward=False, recorded=migration.name)
-        logger.info("Migrated the sensor data database to %s.", migrations[-1].name)
+        else:
+            for migration in enabled[applied:]:
+                await _run_step(connection, migration, backward=False, recorded=migration.name)
+            logger.info("Migrated the sensor data database to %s.", enabled[-1].name)
+    if len(migrations) > len(enabled):
+        await _dry_run_disabled(connection, migrations[len(enabled) :])
 
 
 async def _back_range(
