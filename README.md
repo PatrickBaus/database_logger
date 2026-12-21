@@ -215,11 +215,11 @@ The tables are created and changed by the migrations in [`migrations/`](migratio
 the new ones with the [migration login](#migration_database_user), and stops, if one fails. Without the login, it skips
 them, and only writes to a database at the schema of its version. A release can ship a migration disabled
 (`ENABLED = False` in its module). It is not applied yet, but tested at each start by a dry run, that changes nothing and
-only logs the issues. A later release enables it. [`migrate.py`](migrate.py) runs the migrations by hand. With
-`--dry-run`, it only tests them, without changing anything:
+only logs the issues. A later release enables it. [`migrate.py`](migrate.py) runs the migrations by hand:
 
 ```bash
 python3 migrate.py status                              # The schema of the database, of this version, the pending ones
+python3 migrate.py forward --dry-run                   # Test the new migrations, without changing anything
 python3 migrate.py forward                             # Apply the new migrations
 python3 migrate.py back initial                        # Undo all migrations
 docker exec database_logger python3 migrate.py status  # In the container of the logger
