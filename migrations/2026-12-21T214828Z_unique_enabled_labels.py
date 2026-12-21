@@ -12,9 +12,6 @@ import asyncpg
 
 from schema_migrations import MigrationError
 
-# Shipped disabled, like the baseline before it: it is tested with a dry run at each start, before it is enabled.
-ENABLED = False
-
 DUPLICATES_QUERY = """
     SELECT label, array_agg(id ORDER BY id) AS ids FROM sensors WHERE enabled IS TRUE
     GROUP BY label HAVING count(*) > 1 ORDER BY label
