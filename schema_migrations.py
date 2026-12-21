@@ -21,6 +21,9 @@ after the commit. They must be safe to call again: `after_forward()` of the curr
 
 While migrating, the runner holds a PostgreSQL advisory lock, so that only one `migrate.py` migrates the database at a
 time. The database releases it, if the connection is lost.
+
+A dry run (`migrate.py forward --dry-run`, `back --dry-run`) runs the migrations in a single transaction, that is
+aborted, and reports the issues they find, without changing the database, see `_dry_run()`.
 """
 
 import importlib.util
@@ -364,6 +367,52 @@ async def _run_step(
         await _run_after(connection, migration, after, direction)
 
 
+async def _dry_run(connection: asyncpg.Connection, steps: list[tuple[Migration, bool]]) -> None:
+    """
+    Run the migration steps in a single transaction, then abort it, so that nothing is changed. The later steps see the
+    changes of the earlier ones. The steps after the commit (`after_forward()`, `after_backward()`) are not run, because
+    they cannot be undone, and the migration log and the lock are not written either.
+
+    Parameters
+    ----------
+    connection: asyncpg.Connection
+        The connection to the database. It must not be in a transaction.
+    steps: list of tuple of Migration and bool
+        The migrations and whether each one is undone (True) or applied (False), in the order they would run
+
+    Raises
+    ------
+    MigrationError
+        If a step fails. The error names the step and the reason.
+    """
+    logger = logging.getLogger(__name__)
+    transaction = connection.transaction()
+    await transaction.start()
+    try:
+        for migration, backward in steps:
+            direction = "backward" if backward else "forward"
+            logger.info("Dry run: Migrating the sensor data database %s: %s.", direction, migration.name)
+            try:
+                await (migration.backward if backward else migration.forward)(connection)
+            except Exception as exc:
+                raise MigrationError(
+                    f"Dry run: Migrating {direction} {migration.name} would fail: {_describe(exc).rstrip('.')}."
+                    " Nothing was changed."
+                ) from exc
+            if (migration.after_backward if backward else migration.after_forward) is not None:
+                logger.info(
+                    "Dry run: The steps of %s after its transaction are not run, e.g. refreshing a continuous"
+                    " aggregate.",
+                    migration.name,
+                )
+    except BaseException:
+        if not connection.is_closed():  # Otherwise, the database has aborted the transaction with the session
+            await transaction.rollback()
+        raise
+    await transaction.rollback()
+    logger.info("Dry run: The migrations would succeed. Nothing was changed.")
+
+
 async def _prepare(connection: asyncpg.Connection, migrations: list[Migration]) -> int:
     """
     Create the migration log, if it is missing, and return the number of migrations applied. Call it while holding the
@@ -374,7 +423,7 @@ async def _prepare(connection: asyncpg.Connection, migrations: list[Migration]) 
     return _position(migrations, await current_migration(connection))
 
 
-async def migrate(connection: asyncpg.Connection, *, path: Path = MIGRATIONS_PATH) -> None:
+async def migrate(connection: asyncpg.Connection, *, path: Path = MIGRATIONS_PATH, dry_run: bool = False) -> None:
     """
     Apply the migrations, that were not applied to the database yet, in the order of their names. Each migration runs
     in a transaction of its own, so a migration, that fails, leaves the database at the previous migration.
@@ -385,6 +434,9 @@ async def migrate(connection: asyncpg.Connection, *, path: Path = MIGRATIONS_PAT
         The connection to the database with the login, that owns the schema. It must not be in a transaction.
     path: Path
         The directory of the migration modules
+    dry_run: bool
+        Only check, whether the migrations would succeed, and log the issues, without changing the database. See
+        `_dry_run()`.
 
     Raises
     ------
@@ -393,6 +445,13 @@ async def migrate(connection: asyncpg.Connection, *, path: Path = MIGRATIONS_PAT
     """
     logger = logging.getLogger(__name__)
     migrations = load_migrations(path)
+    if dry_run:
+        applied = _position(migrations, await current_migration(connection))
+        if applied == len(migrations):
+            logger.info("Dry run: The sensor data database is up to date.")
+            return
+        await _dry_run(connection, [(migration, False) for migration in migrations[applied:]])
+        return
     async with migration_lock(connection):
         applied = await _prepare(connection, migrations)
         if applied > 0:
@@ -408,7 +467,23 @@ async def migrate(connection: asyncpg.Connection, *, path: Path = MIGRATIONS_PAT
         logger.info("Migrated the sensor data database to %s.", migrations[-1].name)
 
 
-async def migrate_back(connection: asyncpg.Connection, *, target: str | None, path: Path = MIGRATIONS_PATH) -> None:
+async def _back_range(
+    connection: asyncpg.Connection, migrations: list[Migration], target: str | None
+) -> tuple[int, int]:
+    """Return the number of migrations applied and the number to keep, when migrating back to `target`."""
+    applied = _position(migrations, await current_migration(connection))
+    keep = _position(migrations, target)
+    if keep > applied:
+        raise MigrationError(
+            f"The sensor data database is at {migrations[applied - 1].name if applied else 'the initial schema'},"
+            f" which is older than {target}. Run `python3 migrate.py forward` to migrate it forward."
+        )
+    return applied, keep
+
+
+async def migrate_back(
+    connection: asyncpg.Connection, *, target: str | None, path: Path = MIGRATIONS_PATH, dry_run: bool = False
+) -> None:
     """
     Migrate the database back to the migration `target`, e.g. before going back to an older version of the logger. The
     migrations after it are undone in the reverse order, each in a transaction of its own.
@@ -421,6 +496,9 @@ async def migrate_back(connection: asyncpg.Connection, *, target: str | None, pa
         The name of the migration to go back to, or None for the schema before the first migration
     path: Path
         The directory of the migration modules
+    dry_run: bool
+        Only check, whether the migrations could be undone, and log the issues, without changing the database. See
+        `_dry_run()`.
 
     Raises
     ------
@@ -432,14 +510,13 @@ async def migrate_back(connection: asyncpg.Connection, *, target: str | None, pa
     migrations = load_migrations(path)
     if target is not None and target not in {migration.name for migration in migrations}:
         raise MigrationError(f"The migration {target} is unknown to this version of the logger.")
+    if dry_run:
+        applied, keep = await _back_range(connection, migrations, target)
+        await _dry_run(connection, [(migrations[index], True) for index in range(applied - 1, keep - 1, -1)])
+        return
     async with migration_lock(connection):
-        applied = await _prepare(connection, migrations)
-        keep = _position(migrations, target)
-        if keep > applied:
-            raise MigrationError(
-                f"The sensor data database is at {migrations[applied - 1].name if applied else 'the initial schema'},"
-                f" which is older than {target}. Run `python3 migrate.py forward` to migrate it forward."
-            )
+        await _prepare(connection, migrations)
+        applied, keep = await _back_range(connection, migrations, target)
         for index in range(applied - 1, keep - 1, -1):
             previous = migrations[index - 1].name if index > 0 else None
             await _run_step(connection, migrations[index], backward=True, recorded=previous)

@@ -13,8 +13,9 @@ import asyncpg
 import pytest
 
 import migrate
+from schema_migrations import current_migration as migrate_current
 from settings_sources import FileSecretsSource
-from tests.helpers import run_with_connection
+from tests.helpers import run_with_connection, write_migration
 
 BASELINE = "2026-12-20T233636Z_baseline"
 VARIABLES = [
@@ -268,3 +269,42 @@ def test_forward_twice(caplog):
         assert migrate.main(["forward"]) == 0
 
     assert "The sensor data database is up to date." in caplog.text
+
+
+def test_dry_run_option():
+    """`forward` and `back` take --dry-run."""
+    assert migrate.parse_arguments(["forward", "--dry-run"]).dry_run
+    assert not migrate.parse_arguments(["forward"]).dry_run
+    assert migrate.parse_arguments(["back", "initial", "--dry-run"]).dry_run
+
+
+@pytest.mark.usefixtures("database_environment")
+def test_a_dry_run_changes_nothing(postgres_database, caplog):
+    """`forward --dry-run` and `back --dry-run` only check the migrations and log the issues."""
+    with caplog.at_level(logging.INFO):
+        assert migrate.main(["forward", "--dry-run"]) == 0
+    assert run_with_connection(postgres_database, migrate_current) is None
+    assert caplog.messages[-1] == "Dry run: The migrations would succeed. Nothing was changed."
+
+    assert migrate.main(["forward"]) == 0
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert migrate.main(["back", "initial", "--dry-run"]) == 0
+    assert run_with_connection(postgres_database, migrate_current) == BASELINE
+    assert caplog.messages[-1] == "Dry run: The migrations would succeed. Nothing was changed."
+
+
+@pytest.mark.usefixtures("database_environment")
+def test_a_dry_run_that_finds_an_issue(monkeypatch, tmp_path, caplog):
+    """A dry run, that finds an issue, is reported without a traceback and fails with exit code 1."""
+    write_migration(
+        tmp_path, "2026-01-01T000000Z_broken", "async def forward(connection):\n    raise ValueError('x')\n"
+    )
+    monkeypatch.setattr(migrate, "MIGRATIONS_PATH", tmp_path)
+
+    assert migrate.main(["forward", "--dry-run"]) == 1
+
+    assert errors(caplog) == [
+        "Dry run: Migrating forward 2026-01-01T000000Z_broken would fail: ValueError: x. Nothing was changed."
+    ]
+    assert not any(record.exc_info for record in caplog.records)

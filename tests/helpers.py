@@ -5,6 +5,8 @@ Helper functions shared by the tests.
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager
+from pathlib import Path
+from textwrap import dedent
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
@@ -132,3 +134,80 @@ def run_with_connection(uri: str, scenario: Callable[[asyncpg.Connection], Await
             await conn.close()
 
     return asyncio.run(connect_and_run())
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Migrations of the tests of the migration runner
+# ----------------------------------------------------------------------------------------------------------------------
+
+ADD_GADGETS = "2026-01-01T000000Z_add_gadgets"
+ADD_LABEL = "2026-01-02T000000Z_add_gadget_label"
+
+
+def write_migration(path: Path, name: str, body: str = "") -> None:
+    """Write a migration module with empty migration functions, that the definitions in `body` may replace."""
+    defaults = "async def forward(connection):\n    pass\n\n\nasync def backward(connection):\n    pass\n"
+    (path / f"{name}.py").write_text(defaults + "\n\n" + dedent(body), encoding="utf-8")
+
+
+def gadget_migrations(path: Path) -> Path:
+    """Write two migrations, that create the table `gadgets` and add a column to it."""
+    write_migration(
+        path,
+        ADD_GADGETS,
+        """
+        async def forward(connection):
+            await connection.execute("CREATE TABLE gadgets (id integer PRIMARY KEY)")
+
+        async def backward(connection):
+            await connection.execute("DROP TABLE gadgets")
+        """,
+    )
+    write_migration(
+        path,
+        ADD_LABEL,
+        """
+        async def forward(connection):
+            await connection.execute("ALTER TABLE gadgets ADD COLUMN label text")
+
+        async def backward(connection):
+            await connection.execute("ALTER TABLE gadgets DROP COLUMN label")
+        """,
+    )
+    return path
+
+
+def lost_connection_migration(path: Path) -> None:
+    """Write a migration, that creates the table `gadgets`, then terminates its own connection."""
+    write_migration(
+        path,
+        ADD_GADGETS,
+        """
+        async def forward(connection):
+            await connection.execute("CREATE TABLE gadgets (id integer)")
+            await connection.execute("SELECT pg_terminate_backend(pg_backend_pid())")
+        """,
+    )
+
+
+async def migration_log(conn: asyncpg.Connection) -> list[tuple]:
+    """Return the migration log: the name, whether it is current, and the direction of each step."""
+    records = await conn.fetch("SELECT name, is_current, direction FROM schema_migrations ORDER BY id")
+    return [tuple(record) for record in records]
+
+
+async def columns(conn: asyncpg.Connection, table: str) -> list[str]:
+    """Return the names of the columns of the table, an empty list, if there is no such table."""
+    records = await conn.fetch(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = $1 ORDER BY ordinal_position", table
+    )
+    return [record["column_name"] for record in records]
+
+
+async def advisory_locks(conn: asyncpg.Connection) -> list[tuple[bool]]:
+    """Return the advisory locks taken or waited for in the database, as whether each was granted."""
+    records = await conn.fetch(
+        "SELECT granted FROM pg_locks WHERE locktype = 'advisory' AND database = "
+        "(SELECT oid FROM pg_database WHERE datname = current_database())"
+    )
+    return [tuple(record) for record in records]
