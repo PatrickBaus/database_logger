@@ -147,9 +147,11 @@ class StartupMigrationLoginSettings(EnvSettings):
     def validate_login(self) -> Self:
         """Make sure, that the user and the password are set together."""
         if (self.user is None) != (self.password is None):
+            missing, given = ("USER", "PASSWORD") if self.user is None else ("PASSWORD", "USER")
             raise ValueError(
-                "Set both MIGRATION_DATABASE_USER and MIGRATION_DATABASE_PASSWORD to apply the migrations at startup,"
-                " or neither to skip them."
+                f"MIGRATION_DATABASE_{missing} is not set, but MIGRATION_DATABASE_{given} is. Set"
+                f" MIGRATION_DATABASE_{missing} (or MIGRATION_DATABASE_{missing}_FILE) to apply the migrations at"
+                f" startup, or remove MIGRATION_DATABASE_{given} to skip them."
             )
         return self
 
