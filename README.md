@@ -221,7 +221,7 @@ only logs the issues. A later release enables it. [`migrate.py`](migrate.py) run
 python3 migrate.py status                              # The schema of the database, of this version, the pending ones
 python3 migrate.py forward --dry-run                   # Test the new migrations, without changing anything
 python3 migrate.py forward                             # Apply the new migrations
-python3 migrate.py back 2026-12-20T233636Z_baseline    # Undo the migrations after this one
+python3 migrate.py back initial                        # Undo all migrations
 python3 migrate.py back initial --dry-run              # Test undoing all migrations
 docker exec database_logger python3 migrate.py status  # In the container of the logger
 ```
