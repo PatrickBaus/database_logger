@@ -85,10 +85,10 @@ def test_without_migration_login(caplog):
     assert get_log(caplog) == [(logging.WARNING, NO_LOGIN)]
 
 
-@pytest.mark.parametrize("name", ["MIGRATION_DATABASE_USER", "MIGRATION_DATABASE_PASSWORD"])
-def test_half_a_migration_login(name, environment, caplog):
-    """A migration login, that is only half set, is a mistake. The logger does not start."""
-    environment.setenv(name, "hidden-value")
+@pytest.mark.parametrize(["name", "missing"], [["USER", "PASSWORD"], ["PASSWORD", "USER"]])
+def test_half_a_migration_login(name, missing, environment, caplog):
+    """A migration login, that is only half set, is a mistake. The logger does not start and names the missing part."""
+    environment.setenv(f"MIGRATION_DATABASE_{name}", "hidden-value")
     workers = Workers(environment)
 
     assert asyncio.run(DatabaseLogger().run()) == 1
@@ -96,8 +96,10 @@ def test_half_a_migration_login(name, environment, caplog):
     assert not workers.migration_logins and not workers.consumers
     assert get_log(caplog)[-1] == (
         logging.CRITICAL,
-        "Cannot start the Kraken logger. Invalid settings:\n  MIGRATION_DATABASE_*: Set both MIGRATION_DATABASE_USER"
-        " and MIGRATION_DATABASE_PASSWORD to apply the migrations at startup, or neither to skip them.",
+        f"Cannot start the Kraken logger. Invalid settings:\n  MIGRATION_DATABASE_*: MIGRATION_DATABASE_{missing} is"
+        f" not set, but MIGRATION_DATABASE_{name} is. Set MIGRATION_DATABASE_{missing} (or"
+        f" MIGRATION_DATABASE_{missing}_FILE) to apply the migrations at startup, or remove MIGRATION_DATABASE_{name}"
+        " to skip them.",
     )
     assert "hidden-value" not in caplog.text
 
