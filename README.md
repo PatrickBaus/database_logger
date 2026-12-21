@@ -156,7 +156,16 @@ database. The migrations use it only to connect.
 
 ### `MIGRATION_DATABASE_USER`
 The login, that owns the tables and applies the [migrations](#migrations-of-the-sensor-data-database). If it is not set,
-the logger skips the migrations. It can be read from `MIGRATION_DATABASE_USER_FILE` as well.
+the logger skips the migrations. It can be read from `MIGRATION_DATABASE_USER_FILE` as well. Create it as a superuser
+or the current owner of the tables:
+
+```sql
+CREATE ROLE kraken_migration LOGIN PASSWORD '<password>';
+GRANT CONNECT ON DATABASE sensors TO kraken_migration;
+GRANT USAGE, CREATE ON SCHEMA public TO kraken_migration;
+ALTER TABLE sensors OWNER TO kraken_migration;
+ALTER TABLE sensor_data OWNER TO kraken_migration;
+```
 
 ### `MIGRATION_DATABASE_PASSWORD`
 The password of `MIGRATION_DATABASE_USER`. Prefer a Docker secret file with `MIGRATION_DATABASE_PASSWORD_FILE`.
