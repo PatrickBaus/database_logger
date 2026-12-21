@@ -21,6 +21,9 @@ import asyncpg
 
 from schema_migrations import MigrationError
 
+# Shipped disabled: it is tested with a dry run at each start, before it is enabled.
+ENABLED = False
+
 CREATE_TABLES = """
     CREATE TABLE sensors (
         id serial CONSTRAINT sensors_pkey PRIMARY KEY,

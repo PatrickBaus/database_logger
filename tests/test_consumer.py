@@ -13,7 +13,7 @@ import pytest
 
 import database_logger
 from database_logger import DatabaseLogger
-from schema_migrations import Migration, latest_migration
+from schema_migrations import Migration
 from tests.fake_database import SENSOR_UUID, FakeConnection, FakeDatabase
 from tests.helpers import run_until
 from typedefs import DatabaseParams
@@ -219,7 +219,8 @@ def test_consumer_writes_backlog_as_batch(monkeypatch, caplog):
     ]
 
 
-LATEST = latest_migration()
+# A fictitious migration, so that the tests do not depend on the migrations shipped with the logger
+LATEST = "2026-06-01T000000Z_latest"
 
 
 async def no_step(_connection) -> None:
@@ -259,7 +260,7 @@ def test_consumer_refuses_database_with_older_schema(conn, reason, monkeypatch, 
     monkeypatch.setattr(
         "schema_migrations.load_migrations", lambda _path: [example, Migration(LATEST, no_step, no_step)]
     )
-    migrated = FakeConnection()
+    migrated = FakeConnection(schema=LATEST)
 
     run_consumer(monkeypatch, FakeDatabase(conn, migrated), [create_event(0)])
 
@@ -279,8 +280,9 @@ def test_consumer_refuses_database_with_newer_schema(monkeypatch, caplog):
     to update the logger.
     """
     conn = FakeConnection(schema="2999-01-01T000000Z_unknown")
+    monkeypatch.setattr("schema_migrations.load_migrations", lambda _path: [Migration(LATEST, no_step, no_step)])
 
-    run_consumer(monkeypatch, FakeDatabase(conn, FakeConnection()), [create_event(0)])
+    run_consumer(monkeypatch, FakeDatabase(conn, FakeConnection(schema=LATEST)), [create_event(0)])
 
     assert not conn.batches
     assert get_log(caplog) == [

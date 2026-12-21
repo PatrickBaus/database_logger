@@ -14,9 +14,10 @@ from uuid import UUID, uuid4
 
 import asyncpg
 
+import schema_migrations
 from database_logger import MAX_BATCH_SIZE, POSTGRES_STMS, DatabaseLogger, DatabaseRow
 from schema_migrations import migrate
-from tests.helpers import run_sql, run_until
+from tests.helpers import ADD_GADGETS, run_sql, run_until, write_migration
 from typedefs import DatabaseParams
 
 START = datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc)
@@ -269,12 +270,15 @@ def test_insert_events_retry(postgres_schema, caplog):
     ]
 
 
-def test_logger_waits_for_the_migration(postgres_legacy_schema, caplog):
+def test_logger_waits_for_the_migration(postgres_legacy_schema, monkeypatch, tmp_path, caplog):
     """
     Test that the consumer, with a login that has only the privileges the README lists, refuses to write to a database,
     that was not migrated yet, and writes the events, once it was migrated. It can read the schema version, because the
-    migration log is readable by everybody.
+    migration log is readable by everybody. A migration, that changes nothing, stands in for those of the logger.
     """
+    write_migration(tmp_path, ADD_GADGETS)
+    load = schema_migrations.load_migrations
+    monkeypatch.setattr(schema_migrations, "load_migrations", lambda _path=None: load(tmp_path))
     uri = urlsplit(postgres_legacy_schema)
     role = f"kraken_logger_{uuid4().hex}"
     uuid = uuid4()
@@ -305,7 +309,7 @@ def test_logger_waits_for_the_migration(postgres_legacy_schema, caplog):
                 await asyncio.sleep(0.01)
             conn = await asyncpg.connect(postgres_legacy_schema)
             try:
-                await migrate(conn)
+                await migrate(conn, path=tmp_path)
             finally:
                 await conn.close()
             await queue.join()

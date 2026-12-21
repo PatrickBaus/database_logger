@@ -43,7 +43,7 @@ POSTGRES_URI_VARIABLE = "KRAKEN_TEST_POSTGRES_URI"
 # Set to 1 by CI, so that the tests fail instead of being skipped, if the URI is missing
 POSTGRES_REQUIRED_VARIABLE = "KRAKEN_TEST_POSTGRES_REQUIRED"
 # The schema of the production database before the migrations, created by hand, see the file
-LEGACY_SCHEMA_FILE = Path(__file__).parent / "schema_before_migrations.sql"
+LEGACY_SCHEMA_FILE = Path(__file__).parent / "schema.sql"
 
 
 async def _check_postgres(uri: str) -> None:
@@ -86,7 +86,11 @@ def postgres_database_fixture(postgres_uri: str) -> Iterator[str]:
 
 @pytest.fixture(name="postgres_schema")
 def postgres_schema_fixture(postgres_database: str) -> str:
-    """A database like `postgres_database`, migrated to the schema of this version of the logger by the migrations."""
+    """
+    A database like `postgres_database` with the schema of the production database (tests/schema.sql), migrated to the
+    schema of this version of the logger by its enabled migrations.
+    """
+    run_sql(postgres_database, LEGACY_SCHEMA_FILE.read_text(encoding="utf-8"))
 
     async def apply() -> None:
         conn = await asyncpg.connect(postgres_database, timeout=POSTGRES_TIMEOUT)
@@ -103,7 +107,7 @@ def postgres_schema_fixture(postgres_database: str) -> str:
 def postgres_legacy_schema_fixture(postgres_database: str) -> str:
     """
     A database like `postgres_database` with the schema of the production database created by hand before the
-    migrations (tests/schema_before_migrations.sql). It has no migration log.
+    migrations (tests/schema.sql). It has no migration log.
     """
     run_sql(postgres_database, LEGACY_SCHEMA_FILE.read_text(encoding="utf-8"))
     return postgres_database

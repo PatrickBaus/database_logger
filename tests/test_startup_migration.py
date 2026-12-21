@@ -16,7 +16,7 @@ import database_logger
 from database_logger import DatabaseLogger
 from schema_migrations import MigrationError, check_schema, current_migration, latest_migration, migrate
 from settings_sources import FileSecretsSource
-from tests.helpers import ADD_GADGETS, gadget_migrations, run_with_connection, with_login, write_migration
+from tests.helpers import ADD_GADGETS, ADD_LABEL, gadget_migrations, run_with_connection, with_login, write_migration
 from tests.test_daemon import ENVIRONMENT_VARIABLES, Workers
 from typedefs import DatabaseParams
 
@@ -139,8 +139,9 @@ def test_failed_migration_stops_the_logger(environment):
 # ----------------------------------------------------------------------------------------------------------------------
 
 
-def test_the_logger_migrates_the_database(environment, postgres_database, caplog):
+def test_the_logger_migrates_the_database(environment, postgres_database, tmp_path, caplog):
     """The logger applies its migrations with the migration login, then starts the workers."""
+    migrate_from(environment, gadget_migrations(tmp_path))
     parts = urlsplit(postgres_database)
     environment.setenv("DATABASE_HOST", f"{parts.hostname}:{parts.port}")
     environment.setenv("DATABASE_NAME", parts.path.lstrip("/"))
@@ -154,22 +155,25 @@ def test_the_logger_migrates_the_database(environment, postgres_database, caplog
         assert asyncio.run(DatabaseLogger().run(number_of_publishers=1)) == 0
 
     assert len(workers.consumers) == 1
-    assert run_with_connection(postgres_database, current_migration) == latest_migration()
-    assert f"Migrated the sensor data database to {latest_migration()}." in caplog.messages
+    assert run_with_connection(postgres_database, current_migration) == ADD_LABEL
+    assert f"Migrated the sensor data database to {ADD_LABEL}." in caplog.messages
 
 
-def test_migrate_database(postgres_database, caplog):
+def test_migrate_database(monkeypatch, postgres_database, tmp_path, caplog):
     """The database is migrated to the schema of this version, and the connection is closed afterwards."""
+    path = gadget_migrations(tmp_path)
+    migrate_from(monkeypatch, path)
     login = login_of(postgres_database)
 
     with caplog.at_level(logging.INFO):
         assert asyncio.run(DatabaseLogger().migrate_database(login))
 
-    run_with_connection(postgres_database, check_schema)
+    run_with_connection(postgres_database, lambda conn: check_schema(conn, path))
     assert get_log(caplog) == [
         connecting(login),
-        (logging.INFO, f"Migrating the sensor data database forward: {latest_migration()}."),
-        (logging.INFO, f"Migrated the sensor data database to {latest_migration()}."),
+        (logging.INFO, f"Migrating the sensor data database forward: {ADD_GADGETS}."),
+        (logging.INFO, f"Migrating the sensor data database forward: {ADD_LABEL}."),
+        (logging.INFO, f"Migrated the sensor data database to {ADD_LABEL}."),
     ]
     connections = run_with_connection(
         postgres_database,

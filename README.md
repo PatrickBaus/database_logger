@@ -33,8 +33,7 @@ acquisition daemon. It can connect to an [MQTT](https://en.wikipedia.org/wiki/MQ
 <!-- END doctoc -->
 
 ## Setup
-The `Kraken logger` is best installed via the Docker repository provided with this repository. It creates and updates
-the tables of the database, when it starts, see [Migrations](#migrations-of-the-sensor-data-database).
+The `Kraken logger` is best installed via the Docker repository provided with this repository.
 
 ## ... via [`docker-compose`](https://github.com/docker/compose)
 
@@ -99,9 +98,9 @@ only says so when the logger starts. The value itself is never shown, to keep a 
 
 ### `DATABASE_USER`
 The username used for authentication to the database. This user should have minimal access privileges. The privileges
-required are `SELECT` and `INSERT` on table `sensor_data` and `SELECT` on the tables `sensors` and `schema_migrations`.
-The migrations grant the latter to everybody. Using [docker secrets](https://docs.docker.com/engine/swarm/secrets/) is
-the preferred way though and any password set via secrets will take precedence.
+required are `SELECT` and `INSERT` on table `sensor_data` and `SELECT` on table `sensors`. Using
+[docker secrets](https://docs.docker.com/engine/swarm/secrets/) is the preferred way though and any password set via
+secrets will take precedence.
 
 ### `DATABASE_USER_FILE`
 The mount point of the Docker secret from which the `DATABASE_USER` will be read. Using Docker secrets is a secure way
@@ -315,9 +314,9 @@ docker rm -f kraken-test-timescaledb
 The data is kept in memory and lost, when the container is removed. Set `KRAKEN_TEST_POSTGRES_PORT` to use another port
 than 5432. Any other server with TimescaleDB works as well, e.g.
 `KRAKEN_TEST_POSTGRES_URI="postgresql://postgres:secret@127.0.0.1:5432/postgres"`, if the user may create databases.
-Each test gets a database of its own with a unique name, that is dropped afterwards. The CI sets
-`KRAKEN_TEST_POSTGRES_REQUIRED=1`, so that these tests fail instead of being skipped, if the database is missing.
-`pytest -m "not postgres"` leaves them out. Without them, `pytest --cov` reports a coverage below 100 %.
+Each test gets a database of its own with a unique name, that is dropped afterwards. The tests create the schema of the
+production database from [`tests/schema.sql`](tests/schema.sql). The CI sets `KRAKEN_TEST_POSTGRES_REQUIRED=1`, so that
+these tests fail instead of being skipped, if the database is missing. `pytest -m "not postgres"` leaves them out.
 
 ## Versioning
 I use [SemVer](http://semver.org/) for versioning. For the versions available, see the
