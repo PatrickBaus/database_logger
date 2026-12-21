@@ -4,7 +4,6 @@ Tests for the database consumer, that writes the events to the database.
 
 import asyncio
 import logging
-from collections.abc import Callable
 from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID
@@ -13,111 +12,16 @@ import asyncpg
 import pytest
 
 import database_logger
-from database_logger import POSTGRES_STMS, DatabaseLogger
+from database_logger import DatabaseLogger
+from schema_migrations import Migration
+from tests.fake_database import SENSOR_UUID, FakeConnection, FakeDatabase
 from tests.helpers import run_until
 from typedefs import DatabaseParams
 
-SENSOR_UUID = "a9d2a6b5-5b0c-4b5e-9d3c-0b7a7c1c2d3e"
 # The configuration of the database like `DatabaseLogger.run()` creates it
 DATABASE_CONFIG = DatabaseParams.model_validate(
     {"host": "database:5433", "username": "user", "password": "secret", "database": "sensors"}
 )
-
-
-class FakeConnection:  # pylint: disable=too-many-instance-attributes
-    """
-    A stand-in for the asyncpg connection, that records the rows written. It rejects rows with a `None` value or a value
-    that is not a number, reports rows, that it has already seen, as duplicates and only knows the sensor with the uuid
-    `SENSOR_UUID`.
-
-    Parameters
-    ----------
-    error: Exception, optional
-        Raised instead of storing the rows, e.g. to simulate a connection, that is lost while writing.
-    lost: bool, default=False
-        Simulate a connection, that was lost while it was idle. asyncpg marks such a connection as closed.
-    close_error: Exception, optional
-        Raised when closing the connection, e.g. because the host does not answer.
-    """
-
-    def __init__(self, error: Exception | None = None, lost: bool = False, close_error: Exception | None = None):
-        self.batches: list[list[tuple]] = []
-        self.stored: set[tuple] = set()
-        self.closed = False
-        self.checks: list[float | None] = []  # The timeouts of the queries, that checked the connection
-        self.close_timeout: float | None = None
-        self.__error = error
-        self.__lost = lost
-        self.__close_error = close_error
-        self.__termination_listeners: list[Callable[["FakeConnection"], None]] = []
-
-    def add_termination_listener(self, callback: Callable[["FakeConnection"], None]) -> None:
-        """Add a listener, that is called, when the connection is closed or lost."""
-        self.__termination_listeners.append(callback)
-
-    def __call_termination_listeners(self) -> None:
-        """Like asyncpg, call the listeners once using the event loop and only after marking the connection closed."""
-        for callback in self.__termination_listeners:
-            asyncio.get_running_loop().call_soon(callback, self)
-        self.__termination_listeners.clear()
-
-    def lose(self) -> None:
-        """Simulate the loss of the connection, e.g. because the database host closed or reset it."""
-        self.__lost = True
-        self.__call_termination_listeners()
-
-    def break_silently(self, error: Exception) -> None:
-        """
-        Simulate a connection, that broke without the host closing or resetting it, e.g. because the cable was pulled.
-        Nobody is told, but all queries fail from now on.
-        """
-        self.__error = error
-
-    async def close(self, timeout: float | None = None):
-        """Close the connection. Like asyncpg, drop it, if it cannot be closed."""
-        self.closed = True
-        self.close_timeout = timeout
-        self.__call_termination_listeners()
-        if self.__close_error is not None:
-            raise self.__close_error
-
-    def is_closed(self) -> bool:
-        """Returns `True`, if the connection was closed or lost."""
-        return self.closed or self.__lost
-
-    async def execute(self, query: str, timeout: float | None = None) -> str:
-        """Run the query, that checks the connection."""
-        assert query == "SELECT 1"
-        assert not self.is_closed()
-        self.checks.append(timeout)
-        if self.__error is not None:
-            raise self.__error
-        return "SELECT 1"
-
-    async def fetch(self, statement, times, uuids, sids, values):
-        """Store a batch of rows or reject all of them. Returns the rows, that were skipped, like the database."""
-        assert statement == POSTGRES_STMS["insert_data"]
-        assert not self.closed
-        if self.__lost:
-            raise asyncpg.exceptions.InterfaceError("connection is closed")
-        if self.__error is not None:
-            raise self.__error
-        rows = list(zip(times, uuids, sids, values))
-        if any(value is None for value in values):
-            raise asyncpg.exceptions.NotNullViolationError("null value")
-        if any(not isinstance(value, (int, Decimal)) for value in values):
-            # Raised by asyncpg, if a value cannot be converted to the type of the column
-            raise asyncpg.exceptions.DataError("invalid input for query argument $4")
-        self.batches.append(rows)
-        skipped = []
-        for index, (time, uuid, sid, _) in enumerate(rows, start=1):
-            if uuid != UUID(SENSOR_UUID):
-                skipped.append({"idx": index, "is_unknown": True})
-            elif (time, uuid, sid) in self.stored:
-                skipped.append({"idx": index, "is_unknown": False})
-            else:
-                self.stored.add((time, uuid, sid))
-        return skipped
 
 
 def create_event(index: int, **kwargs):
@@ -262,25 +166,6 @@ def test_insert_events_logs_unknown_sensors(caplog):
     assert not caplog.records
 
 
-class FakeDatabase:  # pylint: disable=too-few-public-methods
-    """
-    A stand-in for the database server. Each connection attempt gets the next outcome, which is either a connection or
-    an error to be raised.
-    """
-
-    def __init__(self, *outcomes: FakeConnection | Exception):
-        self.__outcomes = list(outcomes)
-        self.attempts: list[dict] = []
-
-    async def connect(self, **kwargs) -> FakeConnection:
-        """Replaces `asyncpg.connect()`."""
-        self.attempts.append(kwargs)
-        outcome = self.__outcomes.pop(0)
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-
-
 def run_consumer(monkeypatch, database: FakeDatabase, events: list, **kwargs) -> None:
     """
     Run the consumer until it has worked off all events, then cancel it.
@@ -332,6 +217,93 @@ def test_consumer_writes_backlog_as_batch(monkeypatch, caplog):
         (logging.INFO, "Connecting consumer (worker 0) to database at 'database:5433'."),
         (logging.INFO, "Successfully connected consumer (worker 0) to database at 'database:5433'."),
     ]
+
+
+# A fictitious migration, so that the tests do not depend on the migrations shipped with the logger
+LATEST = "2026-06-01T000000Z_latest"
+
+
+async def no_step(_connection) -> None:
+    """A step of a migration, that does nothing."""
+
+
+MIGRATE_FORWARD = (
+    "Set the migration login (MIGRATION_DATABASE_USER and MIGRATION_DATABASE_PASSWORD) and restart the logger, which"
+    " applies the migrations, or run `python3 migrate.py forward`."
+)
+
+
+@pytest.mark.parametrize(
+    ["conn", "reason"],
+    [
+        [
+            FakeConnection(has_log=False),
+            f"The database was not migrated yet, but this version of the logger needs the schema {LATEST}.",
+        ],
+        [  # Migrated back with `migrate.py back initial`
+            FakeConnection(schema=None),
+            f"The database was not migrated yet, but this version of the logger needs the schema {LATEST}.",
+        ],
+        [
+            FakeConnection(schema="2026-01-01T000000Z_example"),
+            f"The database is at the schema 2026-01-01T000000Z_example, but this version of the logger needs the newer"
+            f" schema {LATEST}.",
+        ],
+    ],
+)
+def test_consumer_refuses_database_with_older_schema(conn, reason, monkeypatch, caplog):
+    """
+    Test that the consumer does not write to a database, that was not migrated to the schema of this version of the
+    logger, but tells to migrate it, and retries. The events are written, once the database was migrated.
+    """
+    example = Migration(name="2026-01-01T000000Z_example", forward=no_step, backward=no_step)
+    monkeypatch.setattr(
+        "schema_migrations.load_migrations", lambda _path: [example, Migration(LATEST, no_step, no_step)]
+    )
+    migrated = FakeConnection(schema=LATEST)
+
+    run_consumer(monkeypatch, FakeDatabase(conn, migrated), [create_event(0)])
+
+    assert not conn.batches and conn.closed
+    assert migrated.batches == [[create_row(0)]]
+    assert get_log(caplog) == [
+        (
+            logging.ERROR,
+            f"Refusing to write to the database 'sensors' at 'database:5433'. {reason} {MIGRATE_FORWARD} Retrying.",
+        )
+    ]
+
+
+def test_consumer_refuses_database_with_newer_schema(monkeypatch, caplog):
+    """
+    Test that the consumer does not write to a database, that was migrated by a newer version of the logger, but tells
+    to update the logger.
+    """
+    conn = FakeConnection(schema="2999-01-01T000000Z_unknown")
+    monkeypatch.setattr("schema_migrations.load_migrations", lambda _path: [Migration(LATEST, no_step, no_step)])
+
+    run_consumer(monkeypatch, FakeDatabase(conn, FakeConnection(schema=LATEST)), [create_event(0)])
+
+    assert not conn.batches
+    assert get_log(caplog) == [
+        (
+            logging.ERROR,
+            "Refusing to write to the database 'sensors' at 'database:5433'. The database was migrated to the schema"
+            f" 2999-01-01T000000Z_unknown, which is unknown to this version of the logger. It needs {LATEST}. The"
+            " database was probably migrated by a newer version. Update the logger. Retrying.",
+        )
+    ]
+
+
+def test_consumer_checks_schema_after_each_reconnect(monkeypatch):
+    """Test that the schema is checked on each connection, before writing to it."""
+    first = FakeConnection(lost=True)
+    second = FakeConnection()
+
+    run_consumer(monkeypatch, FakeDatabase(first, second), [create_event(0)])
+
+    assert (first.schema_checks, second.schema_checks) == (1, 1)
+    assert second.batches == [[create_row(0)]]
 
 
 def test_consumer_limits_batch_size(monkeypatch):

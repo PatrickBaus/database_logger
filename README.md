@@ -19,6 +19,7 @@ acquisition daemon. It can connect to an [MQTT](https://en.wikipedia.org/wiki/MQ
 - [... via `docker-compose`](#-via-docker-compose)
 - [How to extend this image](#how-to-extend-this-image)
 - [Environment Variables](#environment-variables)
+- [Migrations of the sensor data database](#migrations-of-the-sensor-data-database)
 - [Catching up after a reconnect](#catching-up-after-a-reconnect)
 - [RabbitMQ](#rabbitmq)
 - [Logging](#logging)
@@ -151,7 +152,14 @@ The time in seconds the database has to answer a query. By default, this is `60`
 connection is considered broken, e.g. because the database host was powered off or a firewall dropped the connection.
 The logger then reconnects and writes the data again. Writing normally takes milliseconds, so there is no need to change
 it, unless the database is known to block writes for longer. The same time limits each attempt to connect to the
-database.
+database. The migrations use it only to connect.
+
+### `MIGRATION_DATABASE_USER`
+The login, that owns the tables and applies the [migrations](#migrations-of-the-sensor-data-database). If it is not set,
+the logger skips the migrations. It can be read from `MIGRATION_DATABASE_USER_FILE` as well.
+
+### `MIGRATION_DATABASE_PASSWORD`
+The password of `MIGRATION_DATABASE_USER`. Prefer a Docker secret file with `MIGRATION_DATABASE_PASSWORD_FILE`.
 
 ### `MQTT_HOST`
 The hostname(s) of the [MQTT](https://en.wikipedia.org/wiki/MQTT) broker used to publish the sensor data. Multiple hostnames can be supplied to connect
@@ -201,6 +209,21 @@ Changes the logging verbosity of the `Kraken logger`. The options are taken from
 [Python logging](https://docs.python.org/3/library/logging.html#levels) module and can be set `DEBUG`, `INFO`, `WARNING`,
 `ERROR`, `CRITICAL`. The default log level is `INFO`. For more details see [Logging](#logging).
 The old name `APPLICATION_LOG_LEVEL` is no longer read. Rename it to `LOG_LEVEL`.
+
+## Migrations of the sensor data database
+The tables are created and changed by the migrations in [`migrations/`](migrations). When the logger starts, it applies
+the new ones with the [migration login](#migration_database_user), and stops, if one fails. Without the login, it skips
+them, and only writes to a database at the schema of its version. A release can ship a migration disabled
+(`ENABLED = False` in its module). It is not applied yet, but tested at each start by a dry run, that changes nothing and
+only logs the issues. A later release enables it. [`migrate.py`](migrate.py) runs the migrations by hand:
+
+```bash
+python3 migrate.py status                              # The schema of the database, of this version, the pending ones
+python3 migrate.py forward --dry-run                   # Test the new migrations, without changing anything
+python3 migrate.py forward                             # Apply the new migrations
+python3 migrate.py back initial                        # Undo all migrations
+docker exec database_logger python3 migrate.py status  # In the container of the logger
+```
 
 ## Catching up after a reconnect
 If an [`MQTT_CLIENT_ID`](#mqtt_client_id) is set, the broker stores all messages while the `Kraken logger` is offline and

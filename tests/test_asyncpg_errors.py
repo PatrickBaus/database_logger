@@ -149,11 +149,27 @@ def test_asyncpg_error_of_connection_closed_by_host(caplog):
     assert error == "Connection closed by database host (127.0.0.1:port). Retrying."
 
 
-def test_asyncpg_error_of_connection_closed_by_database_before_writing(caplog):
+async def skip_schema_check(_conn) -> None:
+    """Replaces the check of the schema, so that writing or checking the connection is the first query."""
+
+
+def test_asyncpg_error_of_connection_closed_by_database_before_checking_the_schema(caplog):
+    """
+    Test that asyncpg still raises the error, by which the consumer recognizes a connection, that the database closed
+    right after it was opened, when checking the schema version.
+    """
+    error = get_first_error(caplog, terminate_idle_connection)
+
+    assert error == "Connection to database host (127.0.0.1:port) lost. Reconnecting."
+
+
+def test_asyncpg_error_of_connection_closed_by_database_before_writing(caplog, monkeypatch):
     """
     Test that asyncpg still raises the error, by which the consumer recognizes a connection, that the database closed
     while it was idle, when writing the next event.
     """
+    monkeypatch.setattr(database_logger, "check_schema", skip_schema_check)
+
     error = get_first_error(caplog, terminate_idle_connection)
 
     assert error == "Connection to database host (127.0.0.1:port) lost. Reconnecting."
@@ -165,6 +181,7 @@ def test_asyncpg_error_of_connection_closed_by_database_before_checking(caplog, 
     while it was idle, when checking the connection.
     """
     monkeypatch.setattr(database_logger, "IDLE_CHECK_INTERVAL", 0)  # Check at once
+    monkeypatch.setattr(database_logger, "check_schema", skip_schema_check)
 
     error = get_first_error(caplog, terminate_idle_connection, has_event=False)
 

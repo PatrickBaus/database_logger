@@ -61,7 +61,8 @@ branch = true
 relative_files = true
 # Only the code of the logger is measured, not the tests
 source = ["."]
-omit = ["tests/*", "_version.py"]
+# The migrations are checked like a linter by tests/test_migration_modules.py and by a dry run, not tested one by one
+omit = ["tests/*", "_version.py", "migrations/*"]
 
 [tool.coverage.report]
 # Every line and every branch must be covered by a test, `pytest --cov` fails otherwise

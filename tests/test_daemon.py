@@ -38,6 +38,10 @@ ENVIRONMENT_VARIABLES = (
     "MQTT_CLIENT_USER_FILE",
     "MQTT_HOST",
     "MQTT_HOST_FILE",
+    "MIGRATION_DATABASE_USER",
+    "MIGRATION_DATABASE_USER_FILE",
+    "MIGRATION_DATABASE_PASSWORD",
+    "MIGRATION_DATABASE_PASSWORD_FILE",
 )
 
 # The beginning of the message, if the settings are missing or invalid
@@ -48,7 +52,8 @@ BANNER = "#################################################"
 
 class Workers:  # pylint: disable=too-few-public-methods
     """
-    Replaces the producer and the consumers of the logger and records the parameters they are started with.
+    Replaces the producer and the consumers of the logger and records the parameters they are started with. The
+    migrations at startup are replaced as well, they record the migration login.
 
     Parameters
     ----------
@@ -61,9 +66,15 @@ class Workers:  # pylint: disable=too-few-public-methods
         self.__stop_signal = stop_signal
         self.consumers: list[tuple[asyncio.Queue, DatabaseParams, str]] = []
         self.producers: list[tuple[asyncio.Queue, MQTTParams]] = []
+        self.migration_logins: list[DatabaseParams | None] = []
         self.cancelled = 0
         monkeypatch.setattr(DatabaseLogger, "mqtt_consumer", self.__mqtt_consumer)
         monkeypatch.setattr(DatabaseLogger, "mqtt_producer", self.__mqtt_producer)
+        monkeypatch.setattr(DatabaseLogger, "migrate_database", self.__migrate_database)
+
+    async def __migrate_database(self, login: DatabaseParams | None) -> bool:
+        self.migration_logins.append(login)
+        return True
 
     async def __work(self) -> None:
         if self.__stop_signal is None:
@@ -128,6 +139,7 @@ def test_run_starts_workers(environment, caplog):
     ]
     queues = [queue for queue, *_ in workers.producers + workers.consumers]
     assert all(queue is queues[0] for queue in queues)
+    assert workers.migration_logins == [None]
     assert get_log(caplog) == [
         (logging.WARNING, BANNER),
         (logging.WARNING, f"Starting Kraken logger v{database_logger.__version__}..."),
@@ -144,7 +156,11 @@ def test_run_with_optional_settings(environment, tmp_path, caplog):
     """
     Test the optional settings of the logger and that the credentials can be read from secrets files.
     """
-    for name, secret in (("MQTT_CLIENT_PASSWORD", "mqtt secret"), ("DATABASE_PASSWORD", "database secret")):
+    for name, secret in (
+        ("MQTT_CLIENT_PASSWORD", "mqtt secret"),
+        ("DATABASE_PASSWORD", "database secret"),
+        ("MIGRATION_DATABASE_PASSWORD", "owner secret"),
+    ):
         secret_file = tmp_path / name.lower()
         secret_file.write_text(f"{secret}\n", encoding="utf-8")
         environment.setenv(f"{name}_FILE", str(secret_file))
@@ -153,6 +169,7 @@ def test_run_with_optional_settings(environment, tmp_path, caplog):
     environment.setenv("DATABASE_HOST", "database:5433")
     environment.setenv("DATABASE_NAME", "kraken")
     environment.setenv("DATABASE_COMMAND_TIMEOUT", "7.5")
+    environment.setenv("MIGRATION_DATABASE_USER", "owner")
     workers = Workers(environment)
 
     with caplog.at_level(logging.INFO):
@@ -175,6 +192,12 @@ def test_run_with_optional_settings(environment, tmp_path, caplog):
             f"MQTT consumer {i}",
         )
         for i in range(2)
+    ]
+    # The migrations use the database of the logger with the migration login
+    assert workers.migration_logins == [
+        DatabaseParams(
+            host="database:5433", username="owner", password="owner secret", database="kraken", command_timeout=7.5
+        )
     ]
     assert get_log(caplog)[3:] == [(logging.INFO, "MQTT persistence enabled. Using unique client id: 'kraken-logger'.")]
 
@@ -335,8 +358,8 @@ def test_run_reports_all_invalid_settings(environment, caplog):
             logging.CRITICAL,
             f"{CANNOT_START}\n"
             f"  MQTT_HOST: The host {INVALID_HOST} {MQTT_CREDENTIALS}\n"
-            "  DATABASE_USER: not set\n"
-            "  DATABASE_COMMAND_TIMEOUT: Input should be greater than 0",
+            "  DATABASE_COMMAND_TIMEOUT: Input should be greater than 0\n"
+            "  DATABASE_USER: not set",
         )
     ]
     assert "hunter2" not in caplog.text
