@@ -383,6 +383,15 @@ def binary_secret_file(path):
 
 
 SECRETS = ["MQTT_CLIENT_USER", "MQTT_CLIENT_PASSWORD", "DATABASE_USER", "DATABASE_PASSWORD"]
+# The other half of the optional login of the broker, that must be set as well. The login of the database is always set.
+MQTT_LOGIN_PARTNER = {"MQTT_CLIENT_USER": "MQTT_CLIENT_PASSWORD", "MQTT_CLIENT_PASSWORD": "MQTT_CLIENT_USER"}
+
+
+def set_secret(environment: pytest.MonkeyPatch, name: str, value: str) -> None:
+    """Set the secret `name`, and the other half of the login of the broker, if it is a part of it."""
+    environment.setenv(name, value)
+    if name in MQTT_LOGIN_PARTNER:
+        environment.setenv(MQTT_LOGIN_PARTNER[name], "the other half of the login")
 
 
 @pytest.mark.parametrize("name", SECRETS)
@@ -395,7 +404,7 @@ def test_run_with_unreadable_secret_file(name, create_secret_file, environment, 
     secret_file = tmp_path / "my_secret_file"
     reason = create_secret_file(secret_file)
     environment.setenv(f"{name}_FILE", str(secret_file))
-    environment.setenv(name, "from the environment")
+    set_secret(environment, name, "from the environment")
     workers = Workers(environment)
 
     assert asyncio.run(main()) == 0
@@ -444,7 +453,7 @@ def test_run_with_empty_secret_file_setting(name, environment):
     Test that an empty setting for a secrets file is not set, so that the secret is read from the environment variable.
     """
     environment.setenv(f"{name}_FILE", "")
-    environment.setenv(name, "from the environment")
+    set_secret(environment, name, "from the environment")
     workers = Workers(environment)
 
     assert asyncio.run(main()) == 0

@@ -17,7 +17,7 @@ from logger_settings import (
     MqttSettings,
     parse_log_level,
 )
-from settings_sources import FileSecretsSource, env_name, read_settings
+from settings_sources import FileSecretsSource, SettingsError, env_name, load_settings, read_settings
 
 SAMPLE_DOTENV = Path(__file__).parent.parent / ".env.example"
 
@@ -106,6 +106,7 @@ def test_the_passwords_are_never_shown(environment):
     """The passwords are masked in the representation of the settings, e.g. in a log or a traceback."""
     for required, example in REQUIRED_EXAMPLES.items():
         environment.setenv(required, example)
+    environment.setenv("MQTT_CLIENT_USER", "example-mqtt-user")
     environment.setenv("MQTT_CLIENT_PASSWORD", "hidden-pw")
 
     settings = [read_settings(MqttSettings), read_settings(DatabaseSettings)]
@@ -179,3 +180,29 @@ def test_the_settings_of_migrate_py(environment):
         "database": "example_sensors",
         "command_timeout": 60,
     }
+
+
+@pytest.mark.parametrize(["given", "missing"], [["USER", "PASSWORD"], ["PASSWORD", "USER"]])
+def test_half_an_mqtt_login(given, missing, environment):
+    """A login of the broker, that is only half set, is a mistake. The message names the missing part."""
+    environment.setenv("MQTT_HOST", "broker.example")
+    environment.setenv(f"MQTT_CLIENT_{given}", "hidden-value")
+
+    with pytest.raises(SettingsError) as error:
+        load_settings(MqttSettings)
+
+    assert str(error.value) == (
+        f"Invalid settings:\n  MQTT_*: MQTT_CLIENT_{missing} is not set, but MQTT_CLIENT_{given} is. Set"
+        f" MQTT_CLIENT_{missing} (or MQTT_CLIENT_{missing}_FILE) to log in to the broker, or remove MQTT_CLIENT_{given}"
+        " to connect without a login."
+    )
+    assert "hidden-value" not in str(error.value)
+
+
+def test_the_broker_without_a_login(environment):
+    """Without a login, the logger connects to the broker without authentication."""
+    environment.setenv("MQTT_HOST", "broker.example")
+
+    parameters = read_settings(MqttSettings).parameters()
+
+    assert parameters.username is None and parameters.password is None
