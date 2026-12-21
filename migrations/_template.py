@@ -2,8 +2,8 @@
 <What this migration changes and why.>
 
 Copy this template to a module named after the current time (UTC) and the change, e.g.
-`cp migrations/_template.py "migrations/$(date -u +%Y-%m-%dT%H%M%SZ)_<name>.py"`. See "Migrations of the sensor data
-database" in the README.
+`cp migrations/_template.py "migrations/$(date -u +%Y-%m-%dT%H%M%SZ)_<name>.py"`. See migrations/__init__.py for how
+to write a migration.
 """
 
 # The names of the migrations start with a timestamp
