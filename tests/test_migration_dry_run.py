@@ -173,11 +173,14 @@ def test_a_dry_run_does_not_take_the_lock(postgres_database, tmp_path):
 
 
 def test_a_lost_connection_during_a_dry_run(postgres_database, tmp_path):
-    """The database aborts the transaction of a dry run, whose connection is lost. Nothing is changed."""
+    """
+    The database aborts the transaction of a dry run, whose connection is lost. Nothing is changed. The error of the
+    connection is raised, because it is not an issue of the migration.
+    """
     lost_connection_migration(tmp_path)
 
     async def scenario(conn: asyncpg.Connection) -> None:
-        with pytest.raises(MigrationError, match=rf"^Dry run: Migrating forward {ADD_GADGETS} would fail: \w+Error"):
+        with pytest.raises(asyncpg.exceptions.ConnectionDoesNotExistError):
             await migrate(conn, path=tmp_path, dry_run=True)
         assert conn.is_closed()
 

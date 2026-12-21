@@ -4,9 +4,9 @@ The settings of the Kraken database logger, read from environment variables, Doc
 """
 
 import logging
-from typing import Any
+from typing import Any, Self
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
 from settings_sources import EnvSettings
@@ -25,6 +25,19 @@ DEFAULT_DATABASE_NAME = "sensors"
 def _secret(value: SecretStr | None) -> str | None:
     """Return the value of a secret, None if it is not set."""
     return None if value is None else value.get_secret_value()
+
+
+def _login_parameters(server: "DatabaseServerSettings", user: str, password: SecretStr | None) -> DatabaseParams:
+    """Return the parameters of the connection to the database `server` with the login."""
+    return DatabaseParams.model_validate(
+        {
+            "host": server.host,
+            "username": user,
+            "password": _secret(password),
+            "database": server.name,
+            "command_timeout": server.command_timeout,
+        }
+    )
 
 
 class MqttSettings(EnvSettings):
@@ -115,15 +128,34 @@ class MigrationLoginSettings(EnvSettings):
 
     def parameters(self, server: DatabaseServerSettings) -> DatabaseParams:
         """Return the parameters of the connection to the database `server` with this login."""
-        return DatabaseParams.model_validate(
-            {
-                "host": server.host,
-                "username": self.user,
-                "password": self.password.get_secret_value(),
-                "database": server.name,
-                "command_timeout": server.command_timeout,
-            }
-        )
+        return _login_parameters(server, self.user, self.password)
+
+
+class StartupMigrationLoginSettings(EnvSettings):
+    """
+    The login, that the logger applies the migrations with, when it starts: MIGRATION_DATABASE_USER and
+    MIGRATION_DATABASE_PASSWORD, like the one of migrate.py. It is optional: without it, the logger skips the
+    migrations. A login, that is only half set, is refused.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="MIGRATION_DATABASE_", title="MIGRATION_DATABASE_*")
+
+    user: str | None = None
+    password: SecretStr | None = None
+
+    @model_validator(mode="after")
+    def validate_login(self) -> Self:
+        """Make sure, that the user and the password are set together."""
+        if (self.user is None) != (self.password is None):
+            raise ValueError(
+                "Set both MIGRATION_DATABASE_USER and MIGRATION_DATABASE_PASSWORD to apply the migrations at startup,"
+                " or neither to skip them."
+            )
+        return self
+
+    def parameters(self, server: DatabaseServerSettings) -> DatabaseParams | None:
+        """Return the parameters of the connection to the database `server` with this login, None if it is not set."""
+        return None if self.user is None else _login_parameters(server, self.user, self.password)
 
 
 class LogSettings(EnvSettings):

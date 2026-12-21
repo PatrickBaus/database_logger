@@ -418,8 +418,8 @@ def test_failed_after_forward_is_run_again(postgres_database, tmp_path):
                 await migrate(conn, path=tmp_path)
             assert str(error.value) == (
                 f"The migration {ADD_GADGETS} was applied forward, but its after_forward() failed: RuntimeError: The"
-                " gadgets are stuck.. Fix the cause and run `python3 migrate.py forward` again, which runs"
-                " after_forward() again."
+                " gadgets are stuck.. Fix the cause and restart the logger or run `python3 migrate.py forward`, which"
+                " runs after_forward() again."
             )
 
         assert await current_migration(conn) == ADD_GADGETS
@@ -448,15 +448,36 @@ def test_failed_after_backward(postgres_database, tmp_path):
     run_with_connection(postgres_database, scenario)
 
 
+def test_lost_connection_after_the_commit(postgres_database, tmp_path):
+    """A migration, whose connection is lost in after_forward(), stays applied. The error of asyncpg is raised."""
+    write_migration(
+        tmp_path,
+        ADD_GADGETS,
+        """
+        async def after_forward(connection):
+            await connection.execute("SELECT pg_terminate_backend(pg_backend_pid())")
+        """,
+    )
+
+    async def scenario(conn: asyncpg.Connection) -> None:
+        with pytest.raises(asyncpg.exceptions.ConnectionDoesNotExistError):
+            await migrate(conn, path=tmp_path)
+
+    run_with_connection(postgres_database, scenario)
+
+    assert run_with_connection(postgres_database, current_migration) == ADD_GADGETS
+
+
 def test_lost_connection_while_migrating(postgres_database, tmp_path):
     """
-    A migration, whose connection is lost, is not applied. The lock is not released by the runner, but by the database
-    with the session.
+    A migration, whose connection is lost, is not applied. The error of the connection is raised, not a failed
+    migration, so that the caller can connect again. The lock is not released by the runner, but by the database with
+    the session.
     """
     lost_connection_migration(tmp_path)
 
     async def scenario(conn: asyncpg.Connection) -> None:
-        with pytest.raises(MigrationError, match=rf"^Cannot migrate forward {ADD_GADGETS}: \w+Error"):
+        with pytest.raises(asyncpg.exceptions.ConnectionDoesNotExistError):
             await migrate(conn, path=tmp_path)
 
         assert conn.is_closed()
@@ -501,7 +522,10 @@ def test_concurrent_runs_apply_each_migration_once(postgres_database, tmp_path, 
     messages = [record.getMessage() for record in caplog.records]
     assert messages.count(f"Migrating the sensor data database forward: {ADD_GADGETS}.") == 1
     assert (
-        messages.count("Waiting for another instance of migrate.py to finish migrating the sensor data database.") == 1
+        messages.count(
+            "Waiting for another instance of the logger or migrate.py to finish migrating the sensor data database."
+        )
+        == 1
     )
     assert messages.count("The sensor data database is up to date.") == 1
 

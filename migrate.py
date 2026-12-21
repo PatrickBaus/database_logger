@@ -29,6 +29,7 @@ from schema_migrations import (
     MIGRATIONS_PATH,
     MigrationError,
     current_migration,
+    describe_database_error,
     disabled_migrations,
     latest_migration,
     migrate,
@@ -58,38 +59,6 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
             help="run the migrations in a transaction, that is aborted, and log the issues, without changing anything",
         )
     return parser.parse_args(argv)
-
-
-def describe_database_error(exc: Exception, host: tuple[str, int]) -> str:
-    """
-    Describe an error of the connection to the database or of a query without a traceback, like the logger does.
-
-    Parameters
-    ----------
-    exc: Exception
-        The error raised by asyncpg or the socket
-    host: tuple of str and int
-        The host and port of the database
-
-    Returns
-    -------
-    str
-        The message
-    """
-    address = f"({host[0]}:{host[1]})"
-    if isinstance(exc, asyncpg.exceptions.InvalidAuthorizationSpecificationError):
-        # Includes a wrong password
-        return (
-            f"The database {address} rejected the login: {exc}. Check MIGRATION_DATABASE_USER and"
-            " MIGRATION_DATABASE_PASSWORD."
-        )
-    if isinstance(exc, (asyncpg.exceptions.PostgresError, asyncpg.exceptions.InterfaceError)):
-        return f"Database {address} error: {exc}."
-    if isinstance(exc, ConnectionRefusedError):
-        return f"Connection refused by database host {address}."
-    if isinstance(exc, TimeoutError):
-        return f"Connection to database host {address} timed out."
-    return f"Socket error on the connection to the database {address}: {exc}."
 
 
 async def run(arguments: argparse.Namespace, parameters: DatabaseParams) -> None:

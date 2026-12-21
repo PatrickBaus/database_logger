@@ -2,9 +2,9 @@
 The schema migrations of the sensor data database.
 
 The migrations are the modules in `migrations/` at the root of the repository, named `<YYYY-MM-DDTHHMMSSZ>_<name>.py`
-after the time they were written in ISO 8601 (UTC). They are applied in the order of their names, only by `migrate.py`,
-never by the logger. The logger only checks, that the database is at the schema it was written for, see
-`check_schema()`. See the README for how to write a migration.
+after the time they were written in ISO 8601 (UTC). They are applied in the order of their names by `migrate()`: by the
+logger at startup with the migration login, if it is set, or by `migrate.py`. The workers of the logger, that write the
+data, only check, that the database is at the schema they were written for, see `check_schema()`.
 
 Each migration module defines two coroutine functions, that take an asyncpg connection:
 
@@ -17,10 +17,12 @@ same transaction, so a migration is either applied and recorded, or neither. Som
 transaction, e.g. `CALL refresh_continuous_aggregate()` of TimescaleDB or `CREATE INDEX CONCURRENTLY`. A migration runs
 them in the optional coroutine functions `after_forward(connection)` and `after_backward(connection)`, which are called
 after the commit. They must be safe to call again: `after_forward()` of the current migration is called again, each time
-`migrate.py forward` runs, in case it was interrupted before it was done.
+`migrate()` runs, in case it was interrupted before it was done.
 
-While migrating, the runner holds a PostgreSQL advisory lock, so that only one `migrate.py` migrates the database at a
-time. The database releases it, if the connection is lost.
+While migrating, the runner holds a PostgreSQL advisory lock, so that only one instance migrates the database at a
+time. The database releases it, if the connection is lost. A lost connection is raised as the error of asyncpg, not as a
+`MigrationError`: the database rolled back the migration, that was running, so the caller may connect again and migrate
+again.
 
 A dry run (`migrate.py forward --dry-run`, `back --dry-run`) runs the migrations in a single transaction, that is
 aborted, and reports the issues they find, without changing the database, see `_dry_run()`.
@@ -70,12 +72,52 @@ CREATE_LOG_TABLE = f"""
 """
 
 
+# What to do, if the database is at an older schema than the logger needs
+MIGRATE_ADVICE = (
+    "Set the migration login (MIGRATION_DATABASE_USER and MIGRATION_DATABASE_PASSWORD) and restart the logger, which"
+    " applies the migrations, or run `python3 migrate.py forward`."
+)
+
+
 class MigrationError(Exception):
     """Raised, if the database cannot be migrated, e.g. because a migration fails."""
 
 
 class SchemaVersionError(Exception):
     """Raised by `check_schema()`, if the database is not at the schema of this version of the logger."""
+
+
+def describe_database_error(exc: Exception, host: tuple[str, int]) -> str:
+    """
+    Describe an error of the connection to the database with the migration login or of a query, without a traceback,
+    like the logger does.
+
+    Parameters
+    ----------
+    exc: Exception
+        The error raised by asyncpg or the socket
+    host: tuple of str and int
+        The host and port of the database
+
+    Returns
+    -------
+    str
+        The message
+    """
+    address = f"({host[0]}:{host[1]})"
+    if isinstance(exc, asyncpg.exceptions.InvalidAuthorizationSpecificationError):
+        # Includes a wrong password
+        return (
+            f"The database {address} rejected the login: {exc}. Check MIGRATION_DATABASE_USER and"
+            " MIGRATION_DATABASE_PASSWORD."
+        )
+    if isinstance(exc, (asyncpg.exceptions.PostgresError, asyncpg.exceptions.InterfaceError)):
+        return f"Database {address} error: {exc}."
+    if isinstance(exc, ConnectionRefusedError):
+        return f"Connection refused by database host {address}."
+    if isinstance(exc, TimeoutError):
+        return f"Connection to database host {address} timed out."
+    return f"Socket error on the connection to the database {address}: {exc}."
 
 
 @dataclass(frozen=True)
@@ -305,9 +347,8 @@ async def check_schema(connection: asyncpg.Connection, path: Path = MIGRATIONS_P
     needed = expected or "the initial schema"
     if current is None:
         raise SchemaVersionError(
-            f"The database was not migrated yet, but this version of the logger needs the schema {needed}. Run"
-            " `python3 migrate.py forward` with the migration login, see 'Migrations of the sensor data database' in"
-            " the README."
+            f"The database was not migrated yet, but this version of the logger needs the schema {needed}."
+            f" {MIGRATE_ADVICE}"
         )
     if current not in names:
         raise SchemaVersionError(
@@ -322,15 +363,14 @@ async def check_schema(connection: asyncpg.Connection, path: Path = MIGRATIONS_P
         )
     raise SchemaVersionError(
         f"The database is at the schema {current}, but this version of the logger needs the newer schema {needed}."
-        " Run `python3 migrate.py forward` with the migration login, see 'Migrations of the sensor data database' in"
-        " the README."
+        f" {MIGRATE_ADVICE}"
     )
 
 
 @asynccontextmanager
 async def migration_lock(connection: asyncpg.Connection) -> AsyncIterator[None]:
     """
-    Hold the advisory lock of the migrations, so that only one `migrate.py` migrates the database at a time. Two
+    Hold the advisory lock of the migrations, so that only one instance migrates the database at a time. Two
     instances started at the same time would otherwise apply the same migration twice. The lock belongs to the session,
     so the database releases it, if the connection is lost.
 
@@ -341,7 +381,7 @@ async def migration_lock(connection: asyncpg.Connection) -> AsyncIterator[None]:
     """
     if not await connection.fetchval("SELECT pg_try_advisory_lock($1)", LOCK_KEY):
         logging.getLogger(__name__).info(
-            "Waiting for another instance of migrate.py to finish migrating the sensor data database."
+            "Waiting for another instance of the logger or migrate.py to finish migrating the sensor data database."
         )
         await connection.execute("SELECT pg_advisory_lock($1)", LOCK_KEY)
     try:
@@ -353,6 +393,28 @@ async def migration_lock(connection: asyncpg.Connection) -> AsyncIterator[None]:
             # The connection was lost, and the database released the lock with the session. Whether asyncpg already
             # knows, depends on when the reply of the server arrives, so the error is not checked beforehand.
             pass
+
+
+@asynccontextmanager
+async def _transaction(connection: asyncpg.Connection, *, commit: bool) -> AsyncIterator[None]:
+    """
+    Run the block in a transaction, then commit it, or roll it back with `commit=False`. A transaction, whose block
+    fails, is rolled back. Unlike `connection.transaction()` of asyncpg, the error of a lost connection is raised as it
+    is: asyncpg replaces it by an InterfaceError, because it cannot roll the transaction back on a closed connection.
+    The database has rolled it back with the session.
+    """
+    transaction = connection.transaction()
+    await transaction.start()
+    try:
+        yield
+    except BaseException:
+        if not connection.is_closed():
+            await transaction.rollback()
+        raise
+    if commit:
+        await transaction.commit()
+    else:
+        await transaction.rollback()
 
 
 async def _record(connection: asyncpg.Connection, name: str | None, direction: str) -> None:
@@ -391,8 +453,13 @@ async def _run_after(
     try:
         await after(connection)
     except Exception as exc:
+        if connection.is_closed():
+            raise  # The next run of migrate() runs after_forward() again
         if direction == "forward":
-            advice = "Fix the cause and run `python3 migrate.py forward` again, which runs after_forward() again."
+            advice = (
+                "Fix the cause and restart the logger or run `python3 migrate.py forward`, which runs after_forward()"
+                " again."
+            )
         else:
             advice = "Fix the cause and finish the steps of after_backward() by hand."
         raise MigrationError(
@@ -412,10 +479,12 @@ async def _run_step(
     logging.getLogger(__name__).info("Migrating the sensor data database %s: %s.", direction, migration.name)
     step = migration.backward if backward else migration.forward
     try:
-        async with connection.transaction():
+        async with _transaction(connection, commit=True):
             await step(connection)
             await _record(connection, recorded, direction)
     except Exception as exc:
+        if connection.is_closed():
+            raise  # Not a failed migration: the database rolled it back with the session
         raise MigrationError(f"Cannot migrate {direction} {migration.name}: {_describe(exc)}") from exc
     after = migration.after_backward if backward else migration.after_forward
     if after is not None:
@@ -441,15 +510,15 @@ async def _dry_run(connection: asyncpg.Connection, steps: list[tuple[Migration, 
         If a step fails. The error names the step and the reason.
     """
     logger = logging.getLogger(__name__)
-    transaction = connection.transaction()
-    await transaction.start()
-    try:
+    async with _transaction(connection, commit=False):
         for migration, backward in steps:
             direction = "backward" if backward else "forward"
             logger.info("Dry run: Migrating the sensor data database %s: %s.", direction, migration.name)
             try:
                 await (migration.backward if backward else migration.forward)(connection)
             except Exception as exc:
+                if connection.is_closed():
+                    raise  # Not an issue of the migration
                 raise MigrationError(
                     f"Dry run: Migrating {direction} {migration.name} would fail: {_describe(exc).rstrip('.')}."
                     " Nothing was changed."
@@ -460,11 +529,6 @@ async def _dry_run(connection: asyncpg.Connection, steps: list[tuple[Migration, 
                     " aggregate.",
                     migration.name,
                 )
-    except BaseException:
-        if not connection.is_closed():  # Otherwise, the database has aborted the transaction with the session
-            await transaction.rollback()
-        raise
-    await transaction.rollback()
     logger.info("Dry run: The migrations would succeed. Nothing was changed.")
 
 
@@ -473,7 +537,7 @@ async def _prepare(connection: asyncpg.Connection, migrations: list[Migration]) 
     Create the migration log, if it is missing, and return the number of migrations applied. Call it while holding the
     lock.
     """
-    async with connection.transaction():
+    async with _transaction(connection, commit=True):
         await connection.execute(CREATE_LOG_TABLE)
     return _position(migrations, await current_migration(connection))
 

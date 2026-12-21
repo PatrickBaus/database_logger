@@ -227,8 +227,8 @@ async def no_step(_connection) -> None:
 
 
 MIGRATE_FORWARD = (
-    "Run `python3 migrate.py forward` with the migration login, see 'Migrations of the sensor data database' in the"
-    " README."
+    "Set the migration login (MIGRATION_DATABASE_USER and MIGRATION_DATABASE_PASSWORD) and restart the logger, which"
+    " applies the migrations, or run `python3 migrate.py forward`."
 )
 
 

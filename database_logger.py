@@ -49,8 +49,15 @@ from paho.mqtt.enums import ConnackCode, MQTTErrorCode
 from paho.mqtt.reasoncodes import ReasonCode
 
 from _version import __version__
-from logger_settings import DatabaseSettings, LogSettings, MqttSettings
-from schema_migrations import SchemaVersionError, check_schema
+from logger_settings import DatabaseSettings, LogSettings, MqttSettings, StartupMigrationLoginSettings
+from schema_migrations import (
+    MigrationError,
+    SchemaVersionError,
+    check_schema,
+    describe_database_error,
+    load_migrations,
+    migrate,
+)
 from settings_sources import SettingsError, load_settings, read_settings
 from typedefs import DatabaseParams, MQTTParams
 
@@ -107,6 +114,18 @@ DATABASE_CLOSE_TIMEOUT = 5
 IDLE_CHECK_INTERVAL = 30
 # The time in seconds the database has to answer the check
 IDLE_CHECK_TIMEOUT = 10
+
+# The errors of the migrations at startup, that may go away, if the logger tries again: the database cannot be reached,
+# is starting or shutting down, or the connection was lost. The runner raises a lost connection as the error of asyncpg,
+# the migration, that was running, was rolled back. Other errors of the database, e.g. a login, that was refused, or a
+# missing privilege, need a change of the settings or of the database, so the logger stops.
+MIGRATION_RETRY_ERRORS = (
+    OSError,  # Includes TimeoutError and ConnectionRefusedError
+    asyncpg.exceptions.PostgresConnectionError,  # Includes ConnectionDoesNotExistError
+    asyncpg.exceptions.OperatorInterventionError,  # Includes CannotConnectNowError and AdminShutdownError
+    asyncpg.exceptions.TooManyConnectionsError,
+    asyncpg.exceptions.InterfaceError,  # A query on a closed connection, e.g. to release the lock
+)
 
 # A row of the insert_data statement: (time, uuid, sid, value)
 DatabaseRow = tuple[datetime, UUID, int, "int | Decimal"]
@@ -695,6 +714,61 @@ class DatabaseLogger:
                         exc,
                     )
 
+    async def migrate_database(self, login: DatabaseParams | None, reconnect_interval: float = 3) -> bool:
+        """
+        Apply the migrations of the sensor data database, like `migrate.py forward`, before the workers start. It uses
+        the migration login, that owns the tables, and closes the connection afterwards. The workers use the login of
+        the logger. Connecting is retried like the workers do, if the database cannot be reached or the connection is
+        lost.
+
+        Parameters
+        ----------
+        login: DatabaseParams or None
+            The parameters of the connection with the migration login. None, if it is not set: the migrations are
+            skipped, and the workers only write to a database at the schema of this version.
+        reconnect_interval: float
+            Time in seconds between connection attempts.
+
+        Returns
+        -------
+        bool
+            False, if the logger must stop, because a migration failed, or the database refused the migration login or
+            a query, which needs a change of the settings or of the database. True otherwise.
+        """
+        if login is None:
+            self.__logger.warning(
+                "No migration login set (MIGRATION_DATABASE_USER, MIGRATION_DATABASE_PASSWORD). Skipping the migrations"
+                " of the sensor data database. The logger only writes to it, if it is at the schema of this version."
+            )
+            return True
+        previous_reconnect_attempt = asyncio.get_running_loop().time() - reconnect_interval
+        while True:
+            timeout = self._calculate_timeout(previous_reconnect_attempt, reconnect_interval)
+            if round(timeout) > 0:
+                self.__logger.info("Delaying reconnect by %.0f s.", timeout)
+            await asyncio.sleep(timeout)
+            previous_reconnect_attempt = asyncio.get_running_loop().time()
+            try:
+                self.__logger.info("Connecting to the database at '%s:%i' to migrate it.", *login.host)
+                # The command timeout only limits connecting, like migrate.py: a migration may take much longer than
+                # writing data, and the lock is waited for as long as another instance migrates the database.
+                async with self.database_connector(
+                    hostname=login.host[0],
+                    port=login.host[1],
+                    timeout=login.command_timeout,
+                    **login.model_dump(exclude={"host", "command_timeout"}),
+                ) as conn:
+                    await migrate(conn)
+                return True
+            except MigrationError as exc:
+                self.__logger.critical("Cannot start the Kraken logger. %s", exc)
+                return False
+            except MIGRATION_RETRY_ERRORS as exc:
+                self.__logger.error("%s Retrying.", describe_database_error(exc, login.host))
+            except asyncpg.exceptions.PostgresError as exc:
+                self.__logger.critical("Cannot start the Kraken logger. %s", describe_database_error(exc, login.host))
+                return False
+
     async def run(self, number_of_publishers: int = 5) -> int:
         """
         Start the daemon and keep it running through the while (True)
@@ -703,7 +777,8 @@ class DatabaseLogger:
         Returns
         -------
         int
-            The exit status of the process: 1, if the configuration is not usable, 0 otherwise.
+            The exit status of the process: 1, if the configuration is not usable or the database cannot be migrated, 0
+            otherwise.
         """
         self.__logger.warning("#################################################")
         self.__logger.warning("Starting Kraken logger v%s...", __version__)
@@ -716,7 +791,9 @@ class DatabaseLogger:
 
         # Read the environment variables, the secret files (NAME_FILE) and the .env file
         try:
-            mqtt_settings, database_settings = load_settings(MqttSettings, DatabaseSettings)
+            mqtt_settings, database_settings, migration_settings = load_settings(
+                MqttSettings, DatabaseSettings, StartupMigrationLoginSettings
+            )
         except SettingsError as exc:
             # Missing or invalid settings, all of them at once: there is nothing to retry. The message names the
             # variables, but not their values, which might be secrets.
@@ -732,6 +809,14 @@ class DatabaseLogger:
             )
         else:
             self.__logger.info("MQTT persistence enabled. Using unique client id: '%s'.", mqtt_config.identifier)
+
+        try:
+            load_migrations()  # The workers check the schema of the database with them
+        except MigrationError as exc:
+            self.__logger.critical("Cannot start the Kraken logger. %s", exc)
+            return 1
+        if not await self.migrate_database(migration_settings.parameters(database_settings)):
+            return 1
 
         async with asyncio.TaskGroup() as task_group:
             message_queue: asyncio.Queue[DataEventDict] = asyncio.Queue()
