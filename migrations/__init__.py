@@ -25,6 +25,6 @@ migration runs again on each migration run, in case it was interrupted. With Tim
 its policies, `set_chunk_time_interval()`, the compression settings and `add_compression_policy()` can be created in the
 transaction. So create a continuous aggregate `WITH NO DATA` in `forward()` and refresh it in `after_forward()`.
 
-`ENABLED = False` ships a migration disabled, see `_template.py`. Test a new migration against a real database like
-tests/test_schema_migrations.py does, and with `python3 migrate.py forward --dry-run`.
+`ENABLED = False` ships a migration disabled, see `_template.py`. A migration is not tested one by one: check it against
+a real database with `python3 migrate.py forward --dry-run`. tests/test_migration_modules.py checks all migrations.
 """

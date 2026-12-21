@@ -5,7 +5,6 @@ the migrations themselves against a real PostgreSQL with TimescaleDB, see "Tests
 
 import asyncio
 import logging
-import shutil
 from datetime import timedelta
 from pathlib import Path
 
@@ -14,7 +13,6 @@ import pytest
 
 from schema_migrations import (
     LOCK_KEY,
-    MIGRATIONS_PATH,
     MigrationError,
     SchemaVersionError,
     check_schema,
@@ -39,29 +37,9 @@ from tests.helpers import (
     write_migration,
 )
 
-BASELINE = "2026-12-20T233636Z_baseline"
-
-
 # ----------------------------------------------------------------------------------------------------------------------
 # The names and modules of the migrations
 # ----------------------------------------------------------------------------------------------------------------------
-
-
-def test_the_migrations_of_the_logger():
-    """The migrations of the logger have valid names and modules. The template is skipped."""
-    names = migration_names()
-
-    assert names[0] == BASELINE
-    assert latest_migration() == names[-1]
-    assert [migration.name for migration in load_migrations()] == names
-    assert (MIGRATIONS_PATH / "_template.py").exists()
-
-
-def test_the_template_is_a_valid_migration():
-    """A migration copied from the template can be loaded."""
-    migration = load_migration(MIGRATIONS_PATH, "_template")
-
-    assert migration.after_forward is None and migration.after_backward is None
 
 
 def test_migrations_are_ordered_by_name(tmp_path):
@@ -616,7 +594,26 @@ def test_check_schema(postgres_database, tmp_path):
 # Migrations, that the runner must be able to host, e.g. continuous aggregates of TimescaleDB
 # ----------------------------------------------------------------------------------------------------------------------
 
+SENSOR_DATA = "2026-12-01T000000Z_add_sensor_data"
 CONTINUOUS_AGGREGATE = "2027-01-01T000000Z_add_daily_means"
+
+
+def sensor_data_migration(path: Path) -> None:
+    """Write a migration, that creates the hypertable sensor_data, which the continuous aggregate is built on."""
+    write_migration(
+        path,
+        SENSOR_DATA,
+        """
+        async def forward(connection):
+            await connection.execute(
+                "CREATE TABLE sensor_data (time timestamptz NOT NULL, sensor_id integer NOT NULL, value float8)"
+            )
+            await connection.execute("SELECT create_hypertable('sensor_data', 'time')")
+
+        async def backward(connection):
+            await connection.execute("DROP TABLE sensor_data")
+        """,
+    )
 
 
 def continuous_aggregate_migration(path: Path, refresh_in_transaction: bool = False) -> None:
@@ -655,15 +652,13 @@ def test_continuous_aggregate_in_after_forward(postgres_database, tmp_path):
     A continuous aggregate is created without data in the transaction of the migration, and refreshed after the commit.
     Migrating back drops it in a transaction.
     """
-    shutil.copy(MIGRATIONS_PATH / f"{BASELINE}.py", tmp_path)
+    sensor_data_migration(tmp_path)
 
     async def scenario(conn: asyncpg.Connection) -> None:
         await migrate(conn, path=tmp_path)
-        sensor_id = await conn.fetchval("INSERT INTO sensors (label) VALUES ('Lab 1 temperature') RETURNING id")
         await conn.execute(
             "INSERT INTO sensor_data (time, sensor_id, value) VALUES"
-            " ('2026-01-01 00:00:00+00', $1, 1), ('2026-01-01 12:00:00+00', $1, 3), ('2026-01-02 00:00:00+00', $1, 5)",
-            sensor_id,
+            " ('2026-01-01 00:00:00+00', 1, 1), ('2026-01-01 12:00:00+00', 1, 3), ('2026-01-02 00:00:00+00', 1, 5)"
         )
         continuous_aggregate_migration(tmp_path)
 
@@ -677,24 +672,24 @@ def test_continuous_aggregate_in_after_forward(postgres_database, tmp_path):
         )
         assert [record["schedule_interval"] for record in jobs] == [timedelta(days=1)]
 
-        await migrate_back(conn, target=BASELINE, path=tmp_path)
+        await migrate_back(conn, target=SENSOR_DATA, path=tmp_path)
 
         assert await conn.fetchval("SELECT to_regclass('sensor_data_1d')") is None
-        assert await current_migration(conn) == BASELINE
+        assert await current_migration(conn) == SENSOR_DATA
 
     run_with_connection(postgres_database, scenario)
 
 
 def test_continuous_aggregate_cannot_be_refreshed_in_the_transaction(postgres_database, tmp_path):
     """TimescaleDB refuses to refresh a continuous aggregate in a transaction, so the migration is rolled back."""
-    shutil.copy(MIGRATIONS_PATH / f"{BASELINE}.py", tmp_path)
+    sensor_data_migration(tmp_path)
     continuous_aggregate_migration(tmp_path, refresh_in_transaction=True)
 
     async def scenario(conn: asyncpg.Connection) -> None:
         with pytest.raises(MigrationError, match=r"cannot run inside a transaction block"):
             await migrate(conn, path=tmp_path)
 
-        assert await current_migration(conn) == BASELINE
+        assert await current_migration(conn) == SENSOR_DATA
         assert await conn.fetchval("SELECT to_regclass('sensor_data_1d')") is None
 
     run_with_connection(postgres_database, scenario)

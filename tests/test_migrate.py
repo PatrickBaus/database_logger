@@ -15,9 +15,8 @@ import pytest
 import migrate
 from schema_migrations import current_migration as migrate_current
 from settings_sources import FileSecretsSource
-from tests.helpers import run_with_connection, write_migration
+from tests.helpers import ADD_GADGETS, ADD_LABEL, gadget_migrations, run_with_connection, write_migration
 
-BASELINE = "2026-12-20T233636Z_baseline"
 VARIABLES = [
     "DATABASE_HOST",
     "DATABASE_NAME",
@@ -44,8 +43,11 @@ def fixture_environment(monkeypatch, tmp_path) -> pytest.MonkeyPatch:
 def fixture_database_environment(environment, postgres_database, tmp_path) -> pytest.MonkeyPatch:
     """
     The settings of migrate.py for the database `postgres_database`. The password of the migration login is read from
-    a secret file.
+    a secret file. migrate.py applies the gadget migrations written for the test, not those of the logger.
     """
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    environment.setattr(migrate, "MIGRATIONS_PATH", gadget_migrations(migrations))
     uri = urlsplit(postgres_database)
     password_file = tmp_path / "migration_password"
     password_file.write_text(f"{uri.password}\n", encoding="utf-8")
@@ -156,7 +158,7 @@ def test_database_errors(error, message, environment, caplog):
 
 
 class FakeConnection:
-    """A connection to a database at the baseline, that does not answer, when it is closed."""
+    """A connection to a migrated database, that does not answer, when it is closed."""
 
     def __init__(self) -> None:
         self.closed = False
@@ -164,7 +166,7 @@ class FakeConnection:
     async def fetchrow(self, query: str) -> dict[str, str]:
         """Return the current migration."""
         assert query == "SELECT name FROM schema_migrations WHERE is_current"
-        return {"name": BASELINE}
+        return {"name": ADD_GADGETS}
 
     async def close(self, timeout: float) -> None:
         """Give up closing the connection like asyncpg."""
@@ -203,7 +205,7 @@ def test_connection_not_closed_in_time(environment, capsys):
             "timeout": 7,
         }
     ]
-    assert f"The sensor data database is at: {BASELINE}" in capsys.readouterr().out
+    assert f"The sensor data database is at: {ADD_GADGETS}" in capsys.readouterr().out
 
 
 def test_main_module(environment, caplog):
@@ -222,20 +224,20 @@ def test_commands(postgres_database, capsys, caplog):
     """`status`, `forward` and `back` against a real database."""
     assert migrate.main(["status"]) == 0
     assert capsys.readouterr().out == (
-        f"The sensor data database is at: initial\nThis version of the logger uses: {BASELINE}\n"
+        f"The sensor data database is at: initial\nThis version of the logger uses: {ADD_LABEL}\n"
     )
 
     with caplog.at_level(logging.INFO):
         assert migrate.main(["forward"]) == 0
-    assert f"Migrated the sensor data database to {BASELINE}." in caplog.text
-    assert run_with_connection(postgres_database, lambda conn: conn.fetchval("SELECT count(*) FROM sensors")) == 0
+    assert f"Migrated the sensor data database to {ADD_LABEL}." in caplog.text
+    assert run_with_connection(postgres_database, lambda conn: conn.fetchval("SELECT count(label) FROM gadgets")) == 0
 
     assert migrate.main(["status"]) == 0
     assert capsys.readouterr().out == (
-        f"The sensor data database is at: {BASELINE}\nThis version of the logger uses: {BASELINE}\n"
+        f"The sensor data database is at: {ADD_LABEL}\nThis version of the logger uses: {ADD_LABEL}\n"
     )
 
-    assert migrate.main(["back", BASELINE]) == 0
+    assert migrate.main(["back", ADD_GADGETS]) == 0
     assert migrate.main(["back", "initial"]) == 0
     assert migrate.main(["status"]) == 0
     assert capsys.readouterr().out.startswith("The sensor data database is at: initial\n")
@@ -290,7 +292,7 @@ def test_a_dry_run_changes_nothing(postgres_database, caplog):
     caplog.clear()
     with caplog.at_level(logging.INFO):
         assert migrate.main(["back", "initial", "--dry-run"]) == 0
-    assert run_with_connection(postgres_database, migrate_current) == BASELINE
+    assert run_with_connection(postgres_database, migrate_current) == ADD_LABEL
     assert caplog.messages[-1] == "Dry run: The migrations would succeed. Nothing was changed."
 
 

@@ -10,14 +10,12 @@ import asyncpg
 import pytest
 
 from schema_migrations import (
-    MIGRATIONS_PATH,
     MigrationError,
     SchemaVersionError,
     check_schema,
     current_migration,
     disabled_migrations,
     latest_migration,
-    load_migration,
     load_migrations,
     migrate,
     migrate_back,
@@ -77,13 +75,6 @@ PENDING = (
 # ----------------------------------------------------------------------------------------------------------------------
 # The modules
 # ----------------------------------------------------------------------------------------------------------------------
-
-
-def test_the_baseline_and_the_template_are_enabled():
-    """The flag is optional: a migration is enabled, unless it says otherwise. The template sets it."""
-    assert all(migration.enabled for migration in load_migrations())
-    assert not disabled_migrations()
-    assert load_migration(MIGRATIONS_PATH, "_template").enabled
 
 
 def test_a_disabled_migration_is_loaded(tmp_path):

@@ -84,13 +84,6 @@ def postgres_database_fixture(postgres_uri: str) -> Iterator[str]:
         yield uri
 
 
-@pytest.fixture(name="postgres_plain_database")
-def postgres_plain_database_fixture(postgres_uri: str) -> Iterator[str]:
-    """Like `postgres_database`, but without the TimescaleDB extension, like a plain PostgreSQL server."""
-    with temporary_database(postgres_uri, timescaledb=False) as uri:
-        yield uri
-
-
 @pytest.fixture(name="postgres_schema")
 def postgres_schema_fixture(postgres_database: str) -> str:
     """A database like `postgres_database`, migrated to the schema of this version of the logger by the migrations."""
