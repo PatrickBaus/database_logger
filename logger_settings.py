@@ -43,7 +43,7 @@ def _login_parameters(server: "DatabaseServerSettings", user: str, password: Sec
 class MqttSettings(EnvSettings):
     """
     The MQTT broker: MQTT_HOST, a comma-separated list of host[:port], the optional login and the optional client id
-    MQTT_CLIENT_ID, which enables a persistent session.
+    MQTT_CLIENT_ID, which enables a persistent session. A login, that is only half set, is refused.
     """
 
     model_config = SettingsConfigDict(env_prefix="MQTT_", title="MQTT_*")
@@ -59,6 +59,18 @@ class MqttSettings(EnvSettings):
         """Make sure, that the hosts can be parsed. The error does not show them, they might contain a secret."""
         parse_mqtt_hosts(value)
         return value
+
+    @model_validator(mode="after")
+    def validate_login(self) -> Self:
+        """Make sure, that the user and the password are set together."""
+        if (self.client_user is None) != (self.client_password is None):
+            missing, given = ("USER", "PASSWORD") if self.client_user is None else ("PASSWORD", "USER")
+            raise ValueError(
+                f"MQTT_CLIENT_{missing} is not set, but MQTT_CLIENT_{given} is. Set MQTT_CLIENT_{missing} (or"
+                f" MQTT_CLIENT_{missing}_FILE) to log in to the broker, or remove MQTT_CLIENT_{given} to connect"
+                " without a login."
+            )
+        return self
 
     def parameters(self) -> MQTTParams:
         """Return the parameters of the connection to the broker."""
