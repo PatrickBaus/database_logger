@@ -57,12 +57,6 @@ def with_database(uri: str, database: str) -> str:
     return urlunsplit(urlsplit(uri)._replace(path=f"/{database}"))
 
 
-def with_login(uri: str, user: str, password: str) -> str:
-    """Return the URI with the login replaced."""
-    parts = urlsplit(uri)
-    return urlunsplit(parts._replace(netloc=f"{user}:{password}@{parts.hostname}:{parts.port}"))
-
-
 @contextmanager
 def temporary_database(postgres_uri: str, timescaledb: bool) -> Iterator[str]:
     """

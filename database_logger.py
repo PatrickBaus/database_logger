@@ -114,6 +114,9 @@ DATABASE_CLOSE_TIMEOUT = 5
 IDLE_CHECK_INTERVAL = 30
 # The time in seconds the database has to answer the check
 IDLE_CHECK_TIMEOUT = 10
+# The time in seconds between the attempts to migrate with a login, that the database rejected, like Kraken does. The
+# login only works after a change of the database or of the settings, so there is no need to try it more often.
+LOGIN_RETRY_INTERVAL = 5
 
 # The errors of the migrations at startup, that may go away, if the logger tries again: the database cannot be reached,
 # is starting or shutting down, or the connection was lost. The runner raises a lost connection as the error of asyncpg,
@@ -732,8 +735,8 @@ class DatabaseLogger:
         Returns
         -------
         bool
-            False, if the logger must stop, because a migration failed, or the database refused the migration login or
-            a query, which needs a change of the settings or of the database. True otherwise.
+            False, if the logger must stop, because a migration failed or the database refused a query. True otherwise.
+            A login, that the database rejects, is logged once and tried again every `LOGIN_RETRY_INTERVAL` seconds.
         """
         if login is None:
             self.__logger.warning(
@@ -742,14 +745,17 @@ class DatabaseLogger:
             )
             return True
         previous_reconnect_attempt = asyncio.get_running_loop().time() - reconnect_interval
+        login_error_logged = False
         while True:
-            timeout = self._calculate_timeout(previous_reconnect_attempt, reconnect_interval)
-            if round(timeout) > 0:
+            interval = LOGIN_RETRY_INTERVAL if login_error_logged else reconnect_interval
+            timeout = self._calculate_timeout(previous_reconnect_attempt, interval)
+            if round(timeout) > 0 and not login_error_logged:
                 self.__logger.info("Delaying reconnect by %.0f s.", timeout)
             await asyncio.sleep(timeout)
             previous_reconnect_attempt = asyncio.get_running_loop().time()
             try:
-                self.__logger.info("Connecting to the database at '%s:%i' to migrate it.", *login.host)
+                if not login_error_logged:
+                    self.__logger.info("Connecting to the database at '%s:%i' to migrate it.", *login.host)
                 # The command timeout only limits connecting, like migrate.py: a migration may take much longer than
                 # writing data, and the lock is waited for as long as another instance migrates the database.
                 async with self.database_connector(
@@ -763,6 +769,13 @@ class DatabaseLogger:
             except MigrationError as exc:
                 self.__logger.critical("Cannot start the Kraken logger. %s", exc)
                 return False
+            except asyncpg.exceptions.InvalidAuthorizationSpecificationError as exc:
+                # The database is reachable, but rejects the login. Only log the error once and try again less often.
+                if not login_error_logged:
+                    self.__logger.error(
+                        "%s Retrying every %i s.", describe_database_error(exc, login.host), LOGIN_RETRY_INTERVAL
+                    )
+                    login_error_logged = True
             except MIGRATION_RETRY_ERRORS as exc:
                 self.__logger.error("%s Retrying.", describe_database_error(exc, login.host))
             except asyncpg.exceptions.PostgresError as exc:
