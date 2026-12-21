@@ -1,6 +1,6 @@
 """
-Add the rollups `sensor_data_5m` and `sensor_data_1h` and the function `sensor_series()`, so that Grafana reads ranges
-of 30 days to a year from few rows instead of the raw data.
+Add the rollups `sensor_data_5m` and `sensor_data_1h` and the function `sensor_series()`, so that ranges of 30 days
+to a year are read from few rows instead of the raw data.
 
 - The rollups are continuous aggregates with the average, minimum, maximum and number of the values of each sensor per
   5 minutes and per hour. `sensor_data_1h` is computed from `sensor_data_5m`, its average weighted by the number of
@@ -8,16 +8,11 @@ of 30 days to a year from few rows instead of the raw data.
   and every hour, up to 8 days back, so that a backlog the logger writes late is included. The latest data, which is not
   refreshed yet, is read from the raw data (real-time aggregation). The rollups are compressed after 10 days, after
   their refresh window. TimescaleDB indexes them by (sensor_id, bucket) itself.
-- `sensor_series(label, from, to, bucket_width)` returns the average of a sensor per bucket for a Grafana panel, like
+- `sensor_series(label, from, to, bucket_width)` returns the average of a sensor per bucket for a chart, like
   `time_bucket_gapfill()` and `locf()` with the last value before the range. It finds the sensor by its label among all
   rows, the disabled ones included, so that the data of a sensor and of its replacement form one series. It reads from
-  the source, that fits the bucket width, i.e. Grafana's `$__interval`: under 5 minutes the raw data, under an hour
-  `sensor_data_5m`, else `sensor_data_1h`.
-
-      SELECT time, value - 273.15 AS "Room"
-      FROM sensor_series('012_temp_ceiling_front', $__timeFrom(), $__timeTo(), '$__interval')
-
-- The role `grafana`, if it exists, may read the rollups and the tables and call the function.
+  the source, that fits the bucket width: under 5 minutes the raw data, under an hour `sensor_data_5m`, else
+  `sensor_data_1h`.
 
 The rollups start empty and are filled for the data, that is older than the refresh window, by
 `python3 migrate.py backfill`. Until then, they cover the last 8 days, once TimescaleDB has refreshed them.
@@ -33,8 +28,6 @@ import asyncpg
 
 # Shipped disabled, like the baseline before it: it is tested with a dry run at each start, before it is enabled.
 ENABLED = False
-
-GRAFANA_ROLE = "grafana"
 
 CREATE_ROLLUPS = """
     CREATE MATERIALIZED VIEW sensor_data_5m WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
@@ -84,7 +77,7 @@ CREATE_SENSOR_SERIES = """
     DECLARE
         -- A sensor and the sensors, that it replaced, share the label
         ids integer[] := ARRAY(SELECT sensors.id FROM sensors WHERE sensors.label = sensor_series.label);
-        -- Like time_bucket_gapfill(..., finish => now()) in Grafana: no values are carried into the future
+        -- No values are carried into the future
         finish timestamptz := least(time_to, now());
         previous double precision := (
             SELECT data.value FROM sensor_data AS data
@@ -119,11 +112,6 @@ CREATE_SENSOR_SERIES = """
     $function$;
 """
 
-GRANT_GRAFANA = f"""
-    GRANT SELECT ON sensors, sensor_data, sensor_data_5m, sensor_data_1h TO {GRAFANA_ROLE};
-    GRANT EXECUTE ON FUNCTION sensor_series(text, timestamptz, timestamptz, interval) TO {GRAFANA_ROLE};
-"""
-
 DROP_ALL = """
     DROP FUNCTION IF EXISTS sensor_series(text, timestamptz, timestamptz, interval);
     DROP MATERIALIZED VIEW IF EXISTS sensor_data_1h;
@@ -137,17 +125,12 @@ async def _has_timescaledb(connection: asyncpg.Connection) -> bool:
 
 
 async def forward(connection: asyncpg.Connection) -> None:
-    """Create the rollups, their policies and sensor_series(), and grant them to Grafana. Needs TimescaleDB."""
-    logger = logging.getLogger(__name__)
+    """Create the rollups, their policies and sensor_series(), if TimescaleDB is installed."""
     if not await _has_timescaledb(connection):
-        logger.info("The timescaledb extension is not installed. There are no rollups without it.")
+        logging.getLogger(__name__).info("The timescaledb extension is not installed. There are no rollups without it.")
         return
     await connection.execute(CREATE_ROLLUPS)
     await connection.execute(CREATE_SENSOR_SERIES)
-    if await connection.fetchval("SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = $1)", GRAFANA_ROLE):
-        await connection.execute(GRANT_GRAFANA)
-    else:
-        logger.info("There is no role %s. Grant it the rollups and sensor_series() by hand.", GRAFANA_ROLE)
 
 
 async def backward(connection: asyncpg.Connection) -> None:
