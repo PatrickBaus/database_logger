@@ -18,9 +18,6 @@ import logging
 
 import asyncpg
 
-# Shipped disabled, like the baseline before it: it is tested with a dry run at each start, before it is enabled.
-ENABLED = False
-
 FORWARD = """
     SELECT set_chunk_time_interval('sensor_data', INTERVAL '7 days');
     ALTER TABLE sensor_data SET (

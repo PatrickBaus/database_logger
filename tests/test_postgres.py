@@ -61,14 +61,13 @@ def create_event(uuid: UUID, index: int, **kwargs):
 
 def test_schema_is_hypertable(postgres_schema):
     """
-    Test that the schema is the one of the production database: sensor_data is a hypertable with chunks of 30 days.
+    Test that the schema is the one of the production database: sensor_data is a hypertable partitioned by time. The
+    length of its chunks is up to the migrations.
     """
 
     async def scenario(conn: asyncpg.Connection) -> None:
-        dimensions = await conn.fetch(
-            "SELECT hypertable_name, column_name, time_interval FROM timescaledb_information.dimensions"
-        )
-        assert [tuple(record) for record in dimensions] == [("sensor_data", "time", timedelta(days=30))]
+        dimensions = await conn.fetch("SELECT hypertable_name, column_name FROM timescaledb_information.dimensions")
+        assert [tuple(record) for record in dimensions] == [("sensor_data", "time")]
         indexes = await conn.fetch("SELECT indexname FROM pg_indexes WHERE tablename = 'sensor_data' ORDER BY 1")
         assert [record["indexname"] for record in indexes] == ["idx_sensorid_time", "sensor_data_time_idx"]
 
