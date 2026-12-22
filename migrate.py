@@ -9,6 +9,10 @@ version of the logger:
     python3 migrate.py forward            # Apply the new migrations
     python3 migrate.py back <migration>   # Undo the migrations after <migration>
     python3 migrate.py back initial       # Undo all migrations
+    python3 migrate.py backfill           # Fill the rollups with the data, that TimescaleDB does not refresh
+
+`backfill` fills the rollups (continuous aggregates) with the data older than their refresh window, see rollups.py. The
+logger does the same in the background at each start, if the migration login is set.
 
 `forward` applies the enabled migrations only. The ones shipped disabled (ENABLED = False in their module) are listed
 by `status` and checked by a dry run after `forward`, that only logs the issues. `forward --dry-run` checks all of them.
@@ -25,6 +29,7 @@ import sys
 import asyncpg
 
 from logger_settings import DatabaseServerSettings, MigrationLoginSettings
+from rollups import backfill
 from schema_migrations import (
     MIGRATIONS_PATH,
     MigrationError,
@@ -52,6 +57,9 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     forward = commands.add_parser("forward", help="apply the new migrations")
     back = commands.add_parser("back", help="undo the migrations after the given one")
     back.add_argument("target", help=f"the name of the migration to go back to, or '{INITIAL}' to undo all migrations")
+    commands.add_parser(
+        "backfill", help="fill the rollups with the data older than their refresh window, like the logger at each start"
+    )
     for command in (forward, back):
         command.add_argument(
             "--dry-run",
@@ -87,6 +95,8 @@ async def run(arguments: argparse.Namespace, parameters: DatabaseParams) -> None
                     print(f"Pending, but not enabled yet: {name}")
         elif arguments.command == "forward":
             await migrate(connection, path=MIGRATIONS_PATH, dry_run=arguments.dry_run)
+        elif arguments.command == "backfill":
+            await backfill(connection)
         else:
             target = None if arguments.target == INITIAL else arguments.target
             await migrate_back(connection, target=target, path=MIGRATIONS_PATH, dry_run=arguments.dry_run)

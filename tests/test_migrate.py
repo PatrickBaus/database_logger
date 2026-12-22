@@ -15,7 +15,8 @@ import pytest
 import migrate
 from schema_migrations import current_migration as migrate_current
 from settings_sources import FileSecretsSource
-from tests.helpers import ADD_GADGETS, ADD_LABEL, gadget_migrations, run_with_connection, write_migration
+from tests.helpers import ADD_GADGETS, ADD_LABEL, gadget_migrations, run_sql, run_with_connection, write_migration
+from tests.test_rollups import INSERT_READINGS, READINGS, filled
 
 VARIABLES = [
     "DATABASE_HOST",
@@ -365,3 +366,17 @@ def test_status_of_a_database_at_a_disabled_migration(monkeypatch, tmp_path, cap
         "This version of the logger uses: 2026-01-01T000000Z_first\n"
         "Pending, but not enabled yet: 2026-01-03T000000Z_third\n"
     )
+
+
+@pytest.mark.usefixtures("database_environment")
+def test_backfill(postgres_database, caplog):
+    """`backfill` fills the rollups, see tests/test_rollups.py, and logs each week."""
+    run_sql(postgres_database, READINGS + INSERT_READINGS)
+
+    with caplog.at_level(logging.INFO, logger="rollups"):
+        assert migrate.main(["backfill"]) == 0
+
+    assert run_with_connection(postgres_database, filled)["hourly"] == 28801
+    messages = [record.getMessage() for record in caplog.records if record.name == "rollups"]
+    assert messages[0].startswith("Filled public.readings_b_5m up to ")
+    assert messages[-1].startswith("Filled the rollups in ")

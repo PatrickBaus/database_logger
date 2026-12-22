@@ -53,7 +53,7 @@ BANNER = "#################################################"
 class Workers:  # pylint: disable=too-few-public-methods
     """
     Replaces the producer and the consumers of the logger and records the parameters they are started with. The
-    migrations at startup are replaced as well, they record the migration login.
+    migrations and the filling of the rollups at startup are replaced as well, they record the migration login.
 
     Parameters
     ----------
@@ -67,14 +67,19 @@ class Workers:  # pylint: disable=too-few-public-methods
         self.consumers: list[tuple[asyncio.Queue, DatabaseParams, str]] = []
         self.producers: list[tuple[asyncio.Queue, MQTTParams]] = []
         self.migration_logins: list[DatabaseParams | None] = []
+        self.rollup_logins: list[DatabaseParams] = []
         self.cancelled = 0
         monkeypatch.setattr(DatabaseLogger, "mqtt_consumer", self.__mqtt_consumer)
         monkeypatch.setattr(DatabaseLogger, "mqtt_producer", self.__mqtt_producer)
         monkeypatch.setattr(DatabaseLogger, "migrate_database", self.__migrate_database)
+        monkeypatch.setattr(DatabaseLogger, "fill_rollups", self.__fill_rollups)
 
     async def __migrate_database(self, login: DatabaseParams | None) -> bool:
         self.migration_logins.append(login)
         return True
+
+    async def __fill_rollups(self, login: DatabaseParams) -> None:
+        self.rollup_logins.append(login)
 
     async def __work(self) -> None:
         if self.__stop_signal is None:
