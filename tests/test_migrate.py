@@ -271,7 +271,7 @@ def test_forward_twice(caplog):
     with caplog.at_level(logging.INFO):
         assert migrate.main(["forward"]) == 0
 
-    assert "The sensor data database is up to date." in caplog.text
+    assert f"The sensor data database is up to date at {ADD_LABEL}." in caplog.text
 
 
 def test_dry_run_option():
@@ -378,5 +378,5 @@ def test_backfill(postgres_database, caplog):
 
     assert run_with_connection(postgres_database, filled)["hourly"] == 28801
     messages = [record.getMessage() for record in caplog.records if record.name == "rollups"]
-    assert messages[0].startswith("Filled public.readings_b_5m up to ")
+    assert messages[1].startswith("Filled public.readings_b_5m up to ")
     assert messages[-1].startswith("Filled the rollups in ")

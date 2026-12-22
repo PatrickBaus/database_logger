@@ -606,7 +606,9 @@ async def migrate(connection: asyncpg.Connection, *, path: Path = MIGRATIONS_PAT
                 # Finish the current migration, in case migrate.py was interrupted after its transaction was committed
                 await _run_after(connection, current, current.after_forward, "forward")
         if applied == len(enabled):
-            logger.info("The sensor data database is up to date.")
+            logger.info(
+                "The sensor data database is up to date at %s.", enabled[-1].name if enabled else "the initial schema"
+            )
         else:
             for migration in enabled[applied:]:
                 await _run_step(connection, migration, backward=False, recorded=migration.name)

@@ -108,7 +108,7 @@ async def backfill(connection: asyncpg.Connection, progress_level: int = logging
         The connection to the database with the login, that owns the rollups. It must not be in a transaction.
     progress_level: int
         The log level of the progress, one message per window, and of the messages, that there is nothing to fill. The
-        summary is always logged as INFO.
+        start and the summary are always logged as INFO.
     """
     logger = logging.getLogger(__name__)
     if not await connection.fetchval(HAS_TIMESCALEDB_QUERY):
@@ -125,6 +125,10 @@ async def backfill(connection: asyncpg.Connection, progress_level: int = logging
     def on_notice(_connection: asyncpg.Connection, message: asyncpg.PostgresLogMessage) -> None:
         notices.append(message.message)
 
+    logger.info(
+        "Filling the rollups %s with data. This may take a few hours.",
+        ", ".join(aggregate["name"] for aggregate in aggregates),
+    )
     started = time.monotonic()
     refreshed = total = 0
     connection.add_log_listener(on_notice)
