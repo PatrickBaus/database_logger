@@ -126,8 +126,7 @@ async def backfill(connection: asyncpg.Connection, progress_level: int = logging
         notices.append(message.message)
 
     logger.info(
-        "Filling the rollups %s with the data, that TimescaleDB does not refresh by itself. The first time, this takes"
-        " long.",
+        "Filling the rollups %s with data. This may take a few hours.",
         ", ".join(aggregate["name"] for aggregate in aggregates),
     )
     started = time.monotonic()
