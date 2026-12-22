@@ -90,6 +90,8 @@ def errors(caplog) -> list[str]:
 
 def test_the_queue_is_written_to_the_database(queue_directory, monkeypatch, caplog):
     """The events, that are in the queue, when the logger is stopped, are written to the database."""
+    # The logger only waits as long as it takes to write the events, which may be long on a slow computer
+    monkeypatch.setattr(database_logger, "SHUTDOWN_WRITE_TIMEOUT", TEST_TIMEOUT)
     connections = []
 
     async def connect(**_kwargs) -> FakeConnection:
