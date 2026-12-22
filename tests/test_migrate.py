@@ -7,7 +7,6 @@ import logging
 import runpy
 import socket
 import sys
-from collections.abc import Awaitable
 from urllib.parse import urlsplit
 
 import asyncpg
@@ -16,15 +15,8 @@ import pytest
 import migrate
 from schema_migrations import current_migration as migrate_current
 from settings_sources import FileSecretsSource
-from tests.helpers import (
-    ADD_GADGETS,
-    ADD_LABEL,
-    gadget_migrations,
-    run_sql,
-    run_with_connection,
-    temporary_database,
-    write_migration,
-)
+from tests.helpers import ADD_GADGETS, ADD_LABEL, gadget_migrations, run_sql, run_with_connection, write_migration
+from tests.test_rollups import INSERT_READINGS, READINGS, filled
 
 VARIABLES = [
     "DATABASE_HOST",
@@ -376,91 +368,15 @@ def test_status_of_a_database_at_a_disabled_migration(monkeypatch, tmp_path, cap
     )
 
 
-# Two rollups like those of the logger, on a hypertable of their own. They hold only the refreshed data, so that the
-# tests see, what `backfill` filled. The hourly one is computed from the 5-minute one, and its name sorts first, so that
-# refreshing in the order of the names would fill it before its source.
-READINGS = """
-    CREATE TABLE readings ("time" timestamptz NOT NULL, value double precision NOT NULL);
-    SELECT create_hypertable('readings', 'time', chunk_time_interval => INTERVAL '7 days');
-    CREATE MATERIALIZED VIEW readings_b_5m WITH (timescaledb.continuous, timescaledb.materialized_only = true) AS
-        SELECT time_bucket(INTERVAL '5 minutes', "time") AS bucket, count(*) AS count FROM readings GROUP BY bucket
-    WITH NO DATA;
-    CREATE MATERIALIZED VIEW readings_a_1h WITH (timescaledb.continuous, timescaledb.materialized_only = true) AS
-        SELECT time_bucket(INTERVAL '1 hour', bucket) AS bucket, sum(count)::bigint AS count FROM readings_b_5m
-        GROUP BY time_bucket(INTERVAL '1 hour', bucket)
-    WITH NO DATA;
-"""
-# One value per minute over the last 20 days
-INSERT_READINGS = """
-    INSERT INTO readings SELECT t, 1 FROM generate_series(now() - INTERVAL '20 days', now(), INTERVAL '1 minute') AS t
-"""
-
-
-def filled(conn: asyncpg.Connection) -> Awaitable[asyncpg.Record]:
-    """Return the number of rows in `readings` and the number of values in each rollup."""
-    return conn.fetchrow(
-        "SELECT (SELECT count(*) FROM readings) AS raw, (SELECT sum(count) FROM readings_b_5m) AS five_minutes,"
-        " (SELECT sum(count) FROM readings_a_1h) AS hourly"
-    )
-
-
 @pytest.mark.usefixtures("database_environment")
 def test_backfill(postgres_database, caplog):
-    """`backfill` fills the rollups with all the data, one week at a time, the rollup of another rollup last."""
+    """`backfill` fills the rollups, see tests/test_rollups.py, and logs each week."""
     run_sql(postgres_database, READINGS + INSERT_READINGS)
-    assert tuple(run_with_connection(postgres_database, filled)) == (28801, None, None)
 
-    with caplog.at_level(logging.INFO, logger="migrate"):
+    with caplog.at_level(logging.INFO, logger="rollups"):
         assert migrate.main(["backfill"]) == 0
 
-    raw, five_minutes, hourly = run_with_connection(postgres_database, filled)
-    assert raw == five_minutes == hourly
-    messages = [record.getMessage() for record in caplog.records if record.name == "migrate"]
-    five_minute_messages = [message for message in messages if "readings_b_5m" in message]
-    # The 5-minute rollup first. Its source starts with the chunk, that holds the time 20 days ago: 3 or 4 weeks.
-    assert messages[: len(five_minute_messages)] == five_minute_messages
-    windows = len(five_minute_messages)
-    assert windows in (3, 4)
-    assert five_minute_messages[0].startswith("Filled public.readings_b_5m up to ")
-    assert five_minute_messages[0].endswith(f" UTC (1 of {windows}).")
-    assert five_minute_messages[-1] == f"Filled public.readings_b_5m up to the latest data ({windows} of {windows})."
-    # The hourly rollup is computed from the 5-minute one, whose chunks are longer, so it may need more windows
-    hourly_messages = messages[windows:]
-    assert all(message.startswith("Filled public.readings_a_1h up to ") for message in hourly_messages)
-    assert hourly_messages[-1] == (
-        f"Filled public.readings_a_1h up to the latest data ({len(hourly_messages)} of {len(hourly_messages)})."
-    )
-
-    # It is safe to run again
-    assert migrate.main(["backfill"]) == 0
-    assert tuple(run_with_connection(postgres_database, filled)) == (raw, five_minutes, hourly)
-
-
-def test_backfill_without_data(postgres_database, caplog):
-    """A rollup, whose source has no data yet, is skipped."""
-    run_sql(postgres_database, READINGS)
-
-    with caplog.at_level(logging.INFO, logger="migrate"):
-        run_with_connection(postgres_database, migrate.backfill)
-
-    assert [record.getMessage() for record in caplog.records if record.name == "migrate"] == [
-        "There is no data to fill public.readings_b_5m with.",
-        "There is no data to fill public.readings_a_1h with.",
-    ]
-
-
-def test_backfill_without_rollups(postgres_database, caplog):
-    """A database without rollups, e.g. before the migration, that adds them, is left as it is."""
-    with caplog.at_level(logging.INFO, logger="migrate"):
-        run_with_connection(postgres_database, migrate.backfill)
-
-    assert caplog.messages == ["There are no rollups to fill. They are added by a migration."]
-
-
-def test_backfill_without_timescaledb(postgres_uri, caplog):
-    """A plain PostgreSQL has no rollups."""
-    with temporary_database(postgres_uri, timescaledb=False) as uri:
-        with caplog.at_level(logging.INFO, logger="migrate"):
-            run_with_connection(uri, migrate.backfill)
-
-    assert caplog.messages == ["The timescaledb extension is not installed, so there are no rollups to fill."]
+    assert run_with_connection(postgres_database, filled)["hourly"] == 28801
+    messages = [record.getMessage() for record in caplog.records if record.name == "rollups"]
+    assert messages[0].startswith("Filled public.readings_b_5m up to ")
+    assert messages[-1].startswith("Filled the rollups in ")

@@ -50,6 +50,7 @@ from paho.mqtt.reasoncodes import ReasonCode
 
 from _version import __version__
 from logger_settings import DatabaseSettings, LogSettings, MqttSettings, StartupMigrationLoginSettings
+from rollups import backfill
 from schema_migrations import (
     MigrationError,
     SchemaVersionError,
@@ -782,6 +783,33 @@ class DatabaseLogger:
                 self.__logger.critical("Cannot start the Kraken logger. %s", describe_database_error(exc, login.host))
                 return False
 
+    async def fill_rollups(self, login: DatabaseParams) -> None:
+        """
+        Fill the rollups with the data, that TimescaleDB does not refresh by itself, in the background, while the
+        workers write the data, see rollups.py. It uses the migration login, that owns the rollups. A failure is logged,
+        but does not stop the logger: the next start tries again.
+
+        Parameters
+        ----------
+        login: DatabaseParams
+            The parameters of the connection with the migration login
+        """
+        try:
+            async with self.database_connector(
+                hostname=login.host[0],
+                port=login.host[1],
+                timeout=login.command_timeout,
+                **login.model_dump(exclude={"host", "command_timeout"}),
+            ) as conn:
+                await backfill(conn, progress_level=logging.DEBUG)
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # The rollups must not stop the logger
+            reason = (
+                describe_database_error(exc, login.host)
+                if isinstance(exc, (asyncpg.exceptions.PostgresError, asyncpg.exceptions.InterfaceError, OSError))
+                else repr(exc)
+            )
+            self.__logger.error("Cannot fill the rollups. %s The next start tries again.", reason)
+
     async def run(self, number_of_publishers: int = 5) -> int:
         """
         Start the daemon and keep it running through the while (True)
@@ -828,11 +856,15 @@ class DatabaseLogger:
         except MigrationError as exc:
             self.__logger.critical("Cannot start the Kraken logger. %s", exc)
             return 1
-        if not await self.migrate_database(migration_settings.parameters(database_settings)):
+        migration_login = migration_settings.parameters(database_settings)
+        if not await self.migrate_database(migration_login):
             return 1
 
         async with asyncio.TaskGroup() as task_group:
             message_queue: asyncio.Queue[DataEventDict] = asyncio.Queue()
+
+            if migration_login is not None:
+                task_group.create_task(self.fill_rollups(migration_login))
 
             for i in range(number_of_publishers):
                 task_group.create_task(
