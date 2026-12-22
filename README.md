@@ -242,6 +242,14 @@ SELECT time, value FROM sensor_series('012_temp_example', now() - INTERVAL '1 da
 - `fill_gaps`: `true` (the default) returns every bucket of the range. An empty bucket gets the value before it.
   `false` returns only the buckets with values.
 
+### For people using Grafana
+Grafana's macros fill in the range and the bucket width of the panel:
+
+```sql
+SELECT time, value
+FROM sensor_series('011_humidity', $__timeFrom(), $__timeTo(), '$__interval', fill_gaps => false)
+```
+
 ## Catching up after a reconnect
 If an [`MQTT_CLIENT_ID`](#mqtt_client_id) is set, the broker stores all messages while the `Kraken logger` is offline and
 delivers them when it reconnects. The logger writes such a backlog to the database in batches of up to 1000 events,
