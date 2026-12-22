@@ -9,6 +9,8 @@ from unittest.mock import Mock
 
 import aiomqtt
 import pytest
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.reasoncodes import ReasonCode
 
 from mqtt_client import MqttClient
 from tests.helpers import TEST_TIMEOUT
@@ -30,6 +32,11 @@ async def drop_connection(reader: asyncio.StreamReader, writer: asyncio.StreamWr
     await reader.read(1024)
     writer.write(CONNACK)
     writer.close()
+
+
+def asyncio_errors(caplog) -> list[str]:
+    """Return the errors, that asyncio reports, because nobody has handled them."""
+    return [record.getMessage() for record in caplog.records if record.name == "asyncio"]
 
 
 def run_with_broker(broker, session) -> None:
@@ -54,7 +61,23 @@ def test_the_broker_closes_the_connection_while_the_client_disconnects(caplog):
 
     run_with_broker(reject_subscription, session)
 
-    assert not caplog.records
+    assert not asyncio_errors(caplog)
+
+
+def test_the_socket_is_closed_before_it_is_watched(caplog):
+    """A socket, that is closed before the event loop gets to it, is not watched."""
+
+    async def scenario() -> None:
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            MqttClient("broker.example")._on_socket_register_write(  # pylint: disable=protected-access
+                Mock(), None, ours
+            )
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+
+    assert not asyncio_errors(caplog)
 
 
 def test_the_connection_is_lost_before_the_client_disconnects(caplog):
@@ -69,7 +92,24 @@ def test_the_connection_is_lost_before_the_client_disconnects(caplog):
 
     run_with_broker(drop_connection, session)
 
-    assert not caplog.records
+    assert not asyncio_errors(caplog)
+
+
+def test_the_connection_is_lost_while_the_client_connects(caplog):
+    """aiomqtt drops the reason, if the connection is lost, before the client is ready. asyncio does not report it."""
+
+    async def scenario() -> None:
+        client = MqttClient("broker.example")
+        client._connected.set_result(None)  # pylint: disable=protected-access
+        reason = ReasonCode(PacketTypes.DISCONNECT, "Unspecified error")
+        client._on_disconnect(Mock(), None, Mock(), reason)  # pylint: disable=protected-access
+        client._disconnected = asyncio.Future()  # pylint: disable=protected-access
+        gc.collect()
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+
+    assert not asyncio_errors(caplog)
 
 
 def test_an_error_when_sending_is_raised(caplog):
@@ -92,4 +132,4 @@ def test_an_error_when_sending_is_raised(caplog):
 
     asyncio.run(scenario())
 
-    assert not caplog.records
+    assert not asyncio_errors(caplog)

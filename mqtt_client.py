@@ -38,13 +38,26 @@ class MqttClient(aiomqtt.Client):
         # paho-mqtt may call this from the thread, that opens the connection
         self._loop.call_soon_threadsafe(watch_socket)
 
+    def _on_disconnect(self, *args: Any, **kwargs: Any) -> None:
+        """
+        Called by paho-mqtt, when the connection is lost. aiomqtt drops the reason, if this happens while connecting.
+        """
+        super()._on_disconnect(*args, **kwargs)
+        self._mark_reason_as_seen()
+
     async def __aexit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
     ) -> None:
         """
-        Disconnect from the broker. If the connection was lost before, aiomqtt does not look at the reason, and asyncio
-        reports it as an exception, that was never retrieved.
+        Disconnect from the broker. aiomqtt does not look at the reason, if the connection was lost before.
+        """
+        self._mark_reason_as_seen()
+        await super().__aexit__(exc_type, exc, tb)
+
+    def _mark_reason_as_seen(self) -> None:
+        """
+        Look at the reason of a lost connection, so that asyncio does not report it as an exception, that was never
+        retrieved. It is still raised, where the client is used.
         """
         if self._disconnected.done():
-            self._disconnected.exception()  # Mark the reason as seen
-        await super().__aexit__(exc_type, exc, tb)
+            self._disconnected.exception()
