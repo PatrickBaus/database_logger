@@ -27,9 +27,6 @@ import logging
 
 import asyncpg
 
-# Shipped disabled, like the baseline before it: it is tested with a dry run at each start, before it is enabled.
-ENABLED = False
-
 CREATE_ROLLUPS = """
     CREATE MATERIALIZED VIEW sensor_data_5m WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
         SELECT sensor_id, time_bucket(INTERVAL '5 minutes', "time") AS bucket,

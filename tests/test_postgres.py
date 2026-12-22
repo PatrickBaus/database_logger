@@ -66,8 +66,11 @@ def test_schema_is_hypertable(postgres_schema):
     """
 
     async def scenario(conn: asyncpg.Connection) -> None:
-        dimensions = await conn.fetch("SELECT hypertable_name, column_name FROM timescaledb_information.dimensions")
-        assert [tuple(record) for record in dimensions] == [("sensor_data", "time")]
+        # The rollups, that the migrations add, are hypertables as well
+        dimensions = await conn.fetch(
+            "SELECT column_name FROM timescaledb_information.dimensions WHERE hypertable_name = 'sensor_data'"
+        )
+        assert [record["column_name"] for record in dimensions] == ["time"]
         indexes = await conn.fetch("SELECT indexname FROM pg_indexes WHERE tablename = 'sensor_data' ORDER BY 1")
         assert [record["indexname"] for record in indexes] == ["idx_sensorid_time", "sensor_data_time_idx"]
 
