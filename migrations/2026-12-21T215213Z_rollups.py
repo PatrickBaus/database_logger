@@ -8,11 +8,12 @@ to a year are read from few rows instead of the raw data.
   and every hour, up to 8 days back, so that a backlog the logger writes late is included. The latest data, which is not
   refreshed yet, is read from the raw data (real-time aggregation). The rollups are compressed after 10 days, after
   their refresh window. TimescaleDB indexes them by (sensor_id, bucket) itself.
-- `sensor_series(label, from, to, bucket_width)` returns the average of a sensor per bucket for a chart, like
-  `time_bucket_gapfill()` and `locf()` with the last value before the range. It finds the sensor by its label among all
-  rows, the disabled ones included, so that the data of a sensor and of its replacement form one series. It reads from
-  the source, that fits the bucket width: under 5 minutes the raw data, under an hour `sensor_data_5m`, else
-  `sensor_data_1h`.
+- `sensor_series(label, from, to, bucket_width, fill_gaps)` returns the average of a sensor per bucket for a chart. By
+  default (`fill_gaps => true`), every bucket of the range is returned, like `time_bucket_gapfill()` and `locf()` with
+  the last value before the range. With `fill_gaps => false`, only the buckets with values are returned, like
+  `time_bucket()`. It finds the sensor by its label among all rows, the disabled ones included, so that the data of a
+  sensor and of its replacement form one series. It reads from the source, that fits the bucket width: under 5 minutes
+  the raw data, under an hour `sensor_data_5m`, else `sensor_data_1h`.
 
 The rollups start empty and are filled for the data, that is older than the refresh window, by
 `python3 migrate.py backfill`. Until then, they cover the last 8 days, once TimescaleDB has refreshed them.
@@ -71,7 +72,9 @@ CREATE_ROLLUPS = """
 """
 
 CREATE_SENSOR_SERIES = """
-    CREATE FUNCTION sensor_series(label text, time_from timestamptz, time_to timestamptz, bucket_width interval)
+    CREATE FUNCTION sensor_series(
+        label text, time_from timestamptz, time_to timestamptz, bucket_width interval, fill_gaps boolean DEFAULT true
+    )
     RETURNS TABLE ("time" timestamptz, value double precision)
     LANGUAGE plpgsql STABLE AS $function$
     DECLARE
@@ -79,41 +82,69 @@ CREATE_SENSOR_SERIES = """
         ids integer[] := ARRAY(SELECT sensors.id FROM sensors WHERE sensors.label = sensor_series.label);
         -- No values are carried into the future
         finish timestamptz := least(time_to, now());
-        previous double precision := (
+        previous double precision;
+    BEGIN
+        IF NOT fill_gaps THEN
+            -- Only the buckets with values
+            RETURN QUERY
+            WITH source AS (
+                -- The sum and the number of the values of the sensor in the source, that fits the bucket width. Only
+                -- one part of the union is read, the others are skipped by their condition on the bucket width.
+                SELECT data."time" AS bucket, data.value AS total, 1::bigint AS count
+                FROM sensor_data AS data
+                WHERE bucket_width < INTERVAL '5 minutes'
+                    AND data.sensor_id = ANY(ids) AND data."time" >= time_from AND data."time" < finish
+                UNION ALL
+                SELECT rollup.bucket, rollup.avg * rollup.count, rollup.count
+                FROM sensor_data_5m AS rollup
+                WHERE bucket_width >= INTERVAL '5 minutes' AND bucket_width < INTERVAL '1 hour'
+                    AND rollup.sensor_id = ANY(ids) AND rollup.bucket >= time_from AND rollup.bucket < finish
+                UNION ALL
+                SELECT rollup.bucket, rollup.avg * rollup.count, rollup.count
+                FROM sensor_data_1h AS rollup
+                WHERE bucket_width >= INTERVAL '1 hour'
+                    AND rollup.sensor_id = ANY(ids) AND rollup.bucket >= time_from AND rollup.bucket < finish
+            )
+            SELECT time_bucket(bucket_width, source.bucket), sum(source.total) / sum(source.count)
+            FROM source GROUP BY 1 ORDER BY 1;
+            RETURN;
+        END IF;
+        -- Every bucket of the range. An empty one gets the value before it, the first ones the last value before the
+        -- range.
+        previous := (
             SELECT data.value FROM sensor_data AS data
             WHERE data.sensor_id = ANY(ids) AND data."time" < time_from
             ORDER BY data."time" DESC LIMIT 1
         );
-    BEGIN
-        IF bucket_width < INTERVAL '5 minutes' THEN
-            RETURN QUERY
-                SELECT time_bucket_gapfill(bucket_width, data."time", time_from, finish), locf(avg(data.value), previous)
+        RETURN QUERY
+            WITH source AS (
+                -- The sum and the number of the values of the sensor in the source, that fits the bucket width. Only
+                -- one part of the union is read, the others are skipped by their condition on the bucket width.
+                SELECT data."time" AS bucket, data.value AS total, 1::bigint AS count
                 FROM sensor_data AS data
-                WHERE data.sensor_id = ANY(ids) AND data."time" >= time_from AND data."time" < finish
-                GROUP BY 1 ORDER BY 1;
-        ELSIF bucket_width < INTERVAL '1 hour' THEN
-            RETURN QUERY
-                SELECT
-                    time_bucket_gapfill(bucket_width, rollup.bucket, time_from, finish),
-                    locf(sum(rollup.avg * rollup.count) / sum(rollup.count), previous)
+                WHERE bucket_width < INTERVAL '5 minutes'
+                    AND data.sensor_id = ANY(ids) AND data."time" >= time_from AND data."time" < finish
+                UNION ALL
+                SELECT rollup.bucket, rollup.avg * rollup.count, rollup.count
                 FROM sensor_data_5m AS rollup
-                WHERE rollup.sensor_id = ANY(ids) AND rollup.bucket >= time_from AND rollup.bucket < finish
-                GROUP BY 1 ORDER BY 1;
-        ELSE
-            RETURN QUERY
-                SELECT
-                    time_bucket_gapfill(bucket_width, rollup.bucket, time_from, finish),
-                    locf(sum(rollup.avg * rollup.count) / sum(rollup.count), previous)
+                WHERE bucket_width >= INTERVAL '5 minutes' AND bucket_width < INTERVAL '1 hour'
+                    AND rollup.sensor_id = ANY(ids) AND rollup.bucket >= time_from AND rollup.bucket < finish
+                UNION ALL
+                SELECT rollup.bucket, rollup.avg * rollup.count, rollup.count
                 FROM sensor_data_1h AS rollup
-                WHERE rollup.sensor_id = ANY(ids) AND rollup.bucket >= time_from AND rollup.bucket < finish
-                GROUP BY 1 ORDER BY 1;
-        END IF;
+                WHERE bucket_width >= INTERVAL '1 hour'
+                    AND rollup.sensor_id = ANY(ids) AND rollup.bucket >= time_from AND rollup.bucket < finish
+            )
+            SELECT
+                time_bucket_gapfill(bucket_width, source.bucket, time_from, finish),
+                locf(sum(source.total) / sum(source.count), previous)
+            FROM source GROUP BY 1 ORDER BY 1;
     END
     $function$;
 """
 
 DROP_ALL = """
-    DROP FUNCTION IF EXISTS sensor_series(text, timestamptz, timestamptz, interval);
+    DROP FUNCTION IF EXISTS sensor_series(text, timestamptz, timestamptz, interval, boolean);
     DROP MATERIALIZED VIEW IF EXISTS sensor_data_1h;
     DROP MATERIALIZED VIEW IF EXISTS sensor_data_5m;
 """
