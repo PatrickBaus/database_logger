@@ -214,6 +214,25 @@ all subscribers will receive a message exactly once. Using a custom client id en
 delivered as soon as a disconnected client comes back online. The broker will store the messages for the client until
 that happens. By default, a random client id is used and persistence is not enabled.
 
+### `QUEUE_DIRECTORY`
+If the `Kraken logger` is stopped, while the database is down, it saves the events, that are not in the database yet, in
+this directory and writes them at the next start. The Docker image uses `/data`. Mount a volume there to keep the
+events, when the container is replaced:
+
+```yaml
+services:
+  database_logger:
+    image: ghcr.io/patrickbaus/database_logger
+    volumes:
+      - database_logger_queue:/data
+
+volumes:
+  database_logger_queue:
+```
+
+The directory must exist and be writable by the user of the container (UID `5555`), and each logger needs its own.
+Outside of Docker, it is not set by default, and the events are lost.
+
 ### `LOG_LEVEL`
 Changes the logging verbosity of the `Kraken logger`. The options are taken from the
 [Python logging](https://docs.python.org/3/library/logging.html#levels) module and can be set `DEBUG`, `INFO`, `WARNING`,

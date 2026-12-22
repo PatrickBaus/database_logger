@@ -2,20 +2,72 @@
 The MQTT client of the Kraken logger.
 """
 
+import asyncio
 from types import TracebackType
 from typing import Any
 
 import aiomqtt
+from aiomqtt.client import MessagesIterator
 from paho.mqtt.client import Client as PahoClient
+from paho.mqtt.client import MQTTMessage
 
 __all__ = ["MqttClient"]
+
+
+class ReceivedMessages(MessagesIterator):  # pylint: disable=too-few-public-methods
+    """
+    The messages received by an `MqttClient`. A message is either returned or left in the queue of the client. The
+    iterator of aiomqtt drops the message, that it has just taken from the queue, if it is cancelled. If the connection
+    is lost, the messages received before are returned first.
+    """
+
+    _client: "MqttClient"
+
+    async def __anext__(self) -> aiomqtt.Message:
+        # pylint: disable=protected-access
+        queue = self._client._queue
+        disconnected: asyncio.Future[Any] = self._client._disconnected
+        while queue.empty():
+            if disconnected.done():
+                raise aiomqtt.MqttError("Disconnected during message iteration") from disconnected.exception()
+            self._client.message_received.clear()
+            message_received = asyncio.create_task(self._client.message_received.wait())
+            try:
+                await asyncio.wait({message_received, disconnected}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                message_received.cancel()
+        return queue.get_nowait()
 
 
 class MqttClient(aiomqtt.Client):
     """
     An aiomqtt client, that does not make asyncio log a traceback, if the broker closes the connection at a bad moment.
-    The errors, that matter, are raised as usual. See https://github.com/empicano/aiomqtt/issues/410.
+    The errors, that matter, are raised as usual. See https://github.com/empicano/aiomqtt/issues/410. It also does not
+    lose the messages it has received, when it is stopped.
     """
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.message_received = asyncio.Event()
+
+    @property
+    def messages(self) -> ReceivedMessages:
+        """The messages received from the broker."""
+        return ReceivedMessages(self)
+
+    def take_messages(self) -> list[aiomqtt.Message]:
+        """
+        Return the messages, that were received, but not read from `messages`, and forget them. The broker does not send
+        them again, because paho-mqtt has already acknowledged them.
+        """
+        return [self._queue.get_nowait() for _ in range(self._queue.qsize())]
+
+    def _on_message(self, client: PahoClient, userdata: Any, message: MQTTMessage) -> None:
+        """
+        Called by paho-mqtt, when a message was received.
+        """
+        super()._on_message(client, userdata, message)
+        self.message_received.set()
 
     def _on_socket_register_write(self, client: PahoClient, userdata: Any, sock: Any) -> None:
         """

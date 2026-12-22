@@ -4,6 +4,7 @@ The settings of the Kraken database logger, read from environment variables, Doc
 """
 
 import logging
+from pathlib import Path
 from typing import Annotated, Any, Self
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -177,6 +178,17 @@ class StartupMigrationLoginSettings(EnvSettings):
     def parameters(self, server: DatabaseServerSettings) -> DatabaseParams | None:
         """Return the parameters of the connection to the database `server` with this login, None if it is not set."""
         return None if self.user is None else _login_parameters(server, self.user, self.password)
+
+
+class QueueSettings(EnvSettings):
+    """
+    The queue of the events, that wait to be written to the database: QUEUE_DIRECTORY, the directory, that keeps them,
+    if the logger is stopped, while the database is down. By default, they are lost.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="QUEUE_", title="QUEUE_*")
+
+    directory: Path | None = None
 
 
 class LogSettings(EnvSettings):
