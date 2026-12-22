@@ -15,6 +15,7 @@ from logger_settings import (
     LogSettings,
     MigrationLoginSettings,
     MqttSettings,
+    QueueSettings,
     StartupMigrationLoginSettings,
     parse_log_level,
 )
@@ -49,7 +50,7 @@ def setting_fields() -> dict[str, tuple[Any, str]]:
     """Return the settings of the logger and migrate.py by the names of their variables, as their class and field."""
     return {
         env_name(settings_cls, field): (settings_cls, field)
-        for settings_cls in (MqttSettings, DatabaseSettings, LogSettings, MigrationLoginSettings)
+        for settings_cls in (MqttSettings, DatabaseSettings, QueueSettings, LogSettings, MigrationLoginSettings)
         # pylint cannot infer the fields of a pydantic model
         for field in settings_cls.model_fields  # pylint: disable=not-an-iterable
     }
@@ -68,6 +69,7 @@ def test_the_names_of_the_variables():
         "MQTT_CLIENT_PASSWORD",
         "MQTT_CLIENT_USER",
         "MQTT_HOST",
+        "QUEUE_DIRECTORY",
         "MIGRATION_DATABASE_USER",
         "MIGRATION_DATABASE_PASSWORD",
     }
