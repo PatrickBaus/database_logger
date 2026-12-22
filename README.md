@@ -20,6 +20,7 @@ acquisition daemon. It can connect to an [MQTT](https://en.wikipedia.org/wiki/MQ
 - [How to extend this image](#how-to-extend-this-image)
 - [Environment Variables](#environment-variables)
 - [Migrations of the sensor data database](#migrations-of-the-sensor-data-database)
+- [Reading the data of a sensor](#reading-the-data-of-a-sensor)
 - [Catching up after a reconnect](#catching-up-after-a-reconnect)
 - [RabbitMQ](#rabbitmq)
 - [Logging](#logging)
@@ -224,6 +225,22 @@ python3 migrate.py forward                             # Apply the new migration
 python3 migrate.py back initial                        # Undo all migrations
 docker exec database_logger python3 migrate.py status  # In the container of the logger
 ```
+
+## Reading the data of a sensor
+The function `sensor_series(label, from, to, bucket_width, fill_gaps)` returns the average value of a sensor per time
+bucket as the columns `time` and `value`. It needs TimescaleDB.
+
+```sql
+SELECT time, value FROM sensor_series('012_temp_example', '2026-12-01', '2026-12-31', '1 hour');
+SELECT time, value FROM sensor_series('012_temp_example', now() - INTERVAL '1 day', now(), '1m', fill_gaps => false);
+```
+
+- `label`: the label of the sensor. Disabled sensors with the same label, e.g. one, that was replaced, are included.
+- `from`, `to`: the time range.
+- `bucket_width`: e.g. `'30s'`, `'5m'` or `'1h'`. Below 5 minutes, the raw data is read, below 1 hour the 5-minute
+  rollup `sensor_data_5m`, else the hourly rollup `sensor_data_1h`, so that long ranges are read quickly.
+- `fill_gaps`: `true` (the default) returns every bucket of the range. An empty bucket gets the value before it.
+  `false` returns only the buckets with values.
 
 ## Catching up after a reconnect
 If an [`MQTT_CLIENT_ID`](#mqtt_client_id) is set, the broker stores all messages while the `Kraken logger` is offline and
