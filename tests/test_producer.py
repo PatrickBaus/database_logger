@@ -37,6 +37,14 @@ class Session:
     payloads: tuple = ()  # The payload of the messages delivered
     error: Exception | None = None  # Raised after the last message
     keep_open: bool = False  # Wait forever after the last message
+    unread: tuple = ()  # The payload of the messages received, but not read, when the connection is closed
+
+
+def create_message(payload) -> aiomqtt.Message:
+    """Create a message of a sensor."""
+    return aiomqtt.Message(
+        topic=f"sensors/room/temperature/{SENSOR_UUID}", payload=payload, qos=2, retain=False, mid=1, properties=None
+    )
 
 
 class FakeClient:
@@ -61,6 +69,10 @@ class FakeClient:
     async def __aexit__(self, exc_type, exc, traceback):
         self.connected = False
 
+    def take_messages(self) -> list[aiomqtt.Message]:
+        """The messages, that were received, but not read."""
+        return [create_message(payload) for payload in self.__session.unread] if self.__session is not None else []
+
     async def subscribe(self, topic: str, qos: int) -> list[ReasonCode]:
         """
         Record the subscription or raise the error of the script. Like `aiomqtt.Client.subscribe()`, return the reason
@@ -81,14 +93,7 @@ class FakeClient:
             await asyncio.Event().wait()
             return
         for payload in self.__session.payloads:
-            yield aiomqtt.Message(
-                topic=f"sensors/room/temperature/{SENSOR_UUID}",
-                payload=payload,
-                qos=2,
-                retain=False,
-                mid=1,
-                properties=None,
-            )
+            yield create_message(payload)
         if self.__session.error is not None:
             raise self.__session.error
         if self.__session.keep_open:
@@ -674,6 +679,15 @@ def test_producer_reconnects_when_the_stream_of_messages_ends(monkeypatch):
 
     assert len(events) == 2
     assert len(broker.clients) == 3
+
+
+def test_producer_keeps_unread_messages(monkeypatch):
+    """
+    Test that the messages, that were received, but not read, when the connection is closed, are put into the queue.
+    """
+    broker = FakeBroker(Session(payloads=('{"value": 1}',), unread=('{"value": 2}', "not json", '{"value": 3}')))
+
+    assert run_producer(monkeypatch, broker) == [{"value": 1}, {"value": 2}, {"value": 3}]
 
 
 def test_producer_disconnects_when_cancelled(monkeypatch):

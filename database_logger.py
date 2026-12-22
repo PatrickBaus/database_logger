@@ -31,7 +31,7 @@ import logging
 import signal
 import sys
 import warnings
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -49,7 +49,8 @@ from paho.mqtt.enums import ConnackCode, MQTTErrorCode
 from paho.mqtt.reasoncodes import ReasonCode
 
 from _version import __version__
-from logger_settings import DatabaseSettings, LogSettings, MqttSettings, StartupMigrationLoginSettings
+from event_store import Backlog
+from logger_settings import DatabaseSettings, LogSettings, MqttSettings, QueueSettings, StartupMigrationLoginSettings
 from mqtt_client import MqttClient
 from rollups import backfill
 from schema_migrations import (
@@ -120,6 +121,13 @@ IDLE_CHECK_TIMEOUT = 10
 # login only works after a change of the database or of the settings, so there is no need to try it more often.
 LOGIN_RETRY_INTERVAL = 5
 
+# Docker kills a container 10 seconds after telling it to stop. The queued events have to be saved by then.
+
+# The time in seconds the queued events have to be written to the database, when the logger is stopped
+SHUTDOWN_WRITE_TIMEOUT = 5
+# The time in seconds the MQTT broker has to close the connection, when the logger is stopped
+SHUTDOWN_DISCONNECT_TIMEOUT = 2
+
 # The errors of the migrations at startup, that may go away, if the logger tries again: the database cannot be reached,
 # is starting or shutting down, or the connection was lost. The runner raises a lost connection as the error of asyncpg,
 # the migration, that was running, was rolled back. Other errors of the database, e.g. a login, that was refused, or a
@@ -183,6 +191,9 @@ class DatabaseLogger:
         Creates a sensorDaemon object.
         """
         self.__logger = logging.getLogger(__name__)
+        self.__backlog: Backlog[DataEventDict] = Backlog()
+        self.__producer: asyncio.Task[None] | None = None
+        self.__is_stopping = False
 
     @asynccontextmanager
     # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -227,6 +238,43 @@ class DatabaseLogger:
                 # there is nothing left to do. This must not replace the error or the cancellation, that got us here.
                 pass
 
+    async def _queue_message(self, message: aiomqtt.Message, output_queue: asyncio.Queue[DataEventDict]) -> None:
+        """Decode a message of the MQTT broker and put the event into the queue. Invalid messages are logged."""
+        self.__logger.debug("MQTT message received: (%s).", message.payload)
+        try:
+            # aiomqtt allows any type of payload, those, that cannot be decoded, raise a TypeError
+            event = json.loads(cast(bytes, message.payload), parse_float=Decimal)
+            # TODO: validate event
+            await output_queue.put(event)
+        except (json.decoder.JSONDecodeError, TypeError):
+            self.__logger.warning("Received invalid message '%s' on channel '%s'.", message.payload, message.topic)
+
+    @asynccontextmanager
+    async def mqtt_connector(self, output_queue: asyncio.Queue[DataEventDict], **kwargs) -> AsyncIterator[MqttClient]:
+        """
+        Connect to the MQTT broker. The messages, that were received, but not read, when the connection is closed, are
+        put into the queue, because the broker does not send them again.
+
+        Parameters
+        ----------
+        output_queue: Queue of DataEventDict
+            The queue of the producer
+        **kwargs: dict
+            The parameters of the client
+
+        Yields
+        ------
+        MqttClient
+            The connected client
+        """
+        client = MqttClient(**kwargs)
+        try:
+            async with client:
+                yield client
+        finally:
+            for message in client.take_messages():
+                await self._queue_message(message, output_queue)
+
     @staticmethod
     def _calculate_timeout(last_reconnect_attempt: float, reconnect_interval: float) -> float:
         return max(0.0, reconnect_interval - (asyncio.get_running_loop().time() - last_reconnect_attempt))
@@ -268,7 +316,8 @@ class DatabaseLogger:
             try:
                 # Connect to the MQTT broker
                 self.__logger.info("Connecting producer to MQTT broker at '%s:%i'.", hostname, port)
-                async with MqttClient(
+                async with self.mqtt_connector(
+                    output_queue,
                     hostname=hostname,
                     port=port,
                     **mqtt_config.model_dump(exclude={"hosts"}),
@@ -312,15 +361,7 @@ class DatabaseLogger:
                     self.__logger.debug("Subscribed to 'sensors/#': %s.", reasons[0].getName())
                     async for message in client.messages:
                         # if message.topic.matches("sensors/+/+/+"):
-                        self.__logger.debug("MQTT message received: (%s).", message.payload)
-                        try:
-                            event = json.loads(message.payload, parse_float=Decimal)
-                            # TODO: validate event
-                            await output_queue.put(event)
-                        except (json.decoder.JSONDecodeError, TypeError):
-                            self.__logger.warning(
-                                "Received invalid message '%s' on channel '%s'.", message.payload, message.topic
-                            )
+                        await self._queue_message(message, output_queue)
             except aiomqtt.exceptions.MqttConnectError as exc:
                 # The broker answered, but rejected the connection. paho-mqtt reports the reason as a ReasonCode for all
                 # versions of the MQTT protocol, aiomqtt accepts the return code of an MQTT 3.1.1 CONNACK (int) as well.
@@ -524,36 +565,39 @@ class DatabaseLogger:
 
     @staticmethod
     async def _get_event(
-        input_queue: asyncio.Queue[DataEventDict], connection_lost: asyncio.Future[None], timeout: float
-    ) -> list[DataEventDict]:
+        input_queue: asyncio.Queue[DataEventDict],
+        batch: list[DataEventDict],
+        connection_lost: asyncio.Future[None],
+        timeout: float,
+    ) -> None:
         """
-        Wait for the next event, but stop waiting as soon as the connection to the database is lost. The loss of an idle
-        connection would otherwise go unnoticed until the next event arrives. Also stop waiting after the timeout, so
-        the caller can check the connection.
+        Wait for the next event and add it to the batch, but stop waiting as soon as the connection to the database is
+        lost. The loss of an idle connection would otherwise go unnoticed until the next event arrives. Also stop
+        waiting after the timeout, so the caller can check the connection.
 
         Parameters
         ----------
         input_queue: Queue of DataEventDict
             The queue to get the event from.
+        batch: list of DataEventDict
+            The list the event is added to. It is not changed, if the connection was lost or the time was up before.
         connection_lost: Future
             A future, that is done as soon as the connection to the database is lost.
         timeout: float
             The maximum time in seconds to wait for an event.
-
-        Returns
-        -------
-        list of DataEventDict
-            The next event or an empty list, if the connection was lost or the time was up before an event arrived.
         """
-        get_event = asyncio.create_task(input_queue.get())
+
+        async def move_event() -> None:
+            batch.append(await input_queue.get())
+
+        get_event = asyncio.create_task(move_event())
         waiting: set[asyncio.Future] = {get_event, connection_lost}
         try:
             await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
-            return [get_event.result()] if get_event.done() else []
         finally:
             # Stop waiting, if the connection was lost, the time is up or the consumer is shut down. This does not lose
             # an event, that arrives at the same time. An event is only removed from the queue when get() returns, so it
-            # is either returned above or left in the queue. Cancelling a task, that is done, does nothing.
+            # is either in the batch or left in the queue. Cancelling a task, that is done, does nothing.
             get_event.cancel()
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-statements
@@ -583,6 +627,7 @@ class DatabaseLogger:
             The maximum number of events written to the database in a single round trip.
         """
         batch: list[DataEventDict] = []
+        self.__backlog.batches.append(batch)
         is_retry = False  # True, if writing the batch was interrupted, so the database may already have stored it
         previous_reconnect_attempt = asyncio.get_running_loop().time() - reconnect_interval
         while "not connected":
@@ -623,7 +668,7 @@ class DatabaseLogger:
                     while "queue not done":
                         if not batch:
                             # only get new data if we have pushed everything to the DB
-                            batch.extend(await self._get_event(input_queue, connection_lost, IDLE_CHECK_INTERVAL))
+                            await self._get_event(input_queue, batch, connection_lost, IDLE_CHECK_INTERVAL)
                             # Do not wait for more data, but take everything that is already there
                             while batch and len(batch) < max_batch_size and not input_queue.empty():
                                 batch.append(input_queue.get_nowait())
@@ -832,8 +877,8 @@ class DatabaseLogger:
 
         # Read the environment variables, the secret files (NAME_FILE) and the .env file
         try:
-            mqtt_settings, database_settings, migration_settings = load_settings(
-                MqttSettings, DatabaseSettings, StartupMigrationLoginSettings
+            mqtt_settings, database_settings, migration_settings, queue_settings = load_settings(
+                MqttSettings, DatabaseSettings, StartupMigrationLoginSettings, QueueSettings
             )
         except SettingsError as exc:
             # Missing or invalid settings, all of them at once: there is nothing to retry. The message names the
@@ -860,8 +905,13 @@ class DatabaseLogger:
         if not await self.migrate_database(migration_login):
             return 1
 
+        if queue_settings.directory is not None:
+            self.__backlog.load(queue_settings.directory)
+        message_queue = self.__backlog.queue
+
         async with asyncio.TaskGroup() as task_group:
-            message_queue: asyncio.Queue[DataEventDict] = asyncio.Queue()
+            # Remove the saved events, as soon as they are in the database
+            task_group.create_task(self.__backlog.clear_when_written())
 
             if migration_login is not None:
                 task_group.create_task(self.fill_rollups(migration_login))
@@ -872,17 +922,28 @@ class DatabaseLogger:
                 )
 
             # Start the MQTT producer
-            task_group.create_task(self.mqtt_producer(output_queue=message_queue, mqtt_config=mqtt_config))
+            self.__producer = task_group.create_task(
+                self.mqtt_producer(output_queue=message_queue, mqtt_config=mqtt_config)
+            )
 
         return 0
 
     async def shutdown(self):
         """
-        Stops the daemon and gracefully disconnect from all clients.
+        Stops the daemon and gracefully disconnect from all clients. The queued events are written to the database or
+        saved for the next start. Calling it again stops waiting for the database.
         """
         self.__logger.warning("#################################################")
         self.__logger.warning("Stopping Daemon...")
         self.__logger.warning("#################################################")
+
+        is_waiting, self.__is_stopping = not self.__is_stopping, True
+        if self.__producer is not None:
+            # Stop receiving events. If the broker does not close the connection in time, the next attempt stops waiting
+            while not self.__producer.done():
+                self.__producer.cancel()
+                await asyncio.wait({self.__producer}, timeout=SHUTDOWN_DISCONNECT_TIMEOUT)
+            await self.__backlog.write_or_save(SHUTDOWN_WRITE_TIMEOUT if is_waiting else None)
 
         # Get all running tasks
         tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]

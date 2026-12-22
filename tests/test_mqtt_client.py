@@ -133,3 +133,49 @@ def test_an_error_when_sending_is_raised(caplog):
     asyncio.run(scenario())
 
     assert not asyncio_errors(caplog)
+
+
+def publish(number: int) -> bytes:
+    """Create the packet of a message with QoS 0, that has the number as its payload."""
+    payload = b"%03d" % number
+    return b"\x30\x06\x00\x01s" + payload
+
+
+@pytest.mark.parametrize("steps", range(12))
+def test_no_message_is_lost_when_reading_is_cancelled(steps):
+    """
+    A message is either read or still there, no matter at which step of the event loop the reader is cancelled. The
+    messages, that were received before the connection was lost, can still be read.
+    """
+    count = 20
+
+    async def send_messages(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read(1024)
+        writer.write(CONNACK + b"".join(publish(i) for i in range(count)))
+        writer.close()
+
+    async def session(client: MqttClient) -> None:
+        received = []
+
+        async def read() -> None:
+            async for message in client.messages:
+                received.append(message)
+                await asyncio.sleep(0)
+
+        async with client:
+            reader = asyncio.create_task(read())
+            for _ in range(steps):
+                await asyncio.sleep(0)
+            reader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reader
+            with pytest.raises(aiomqtt.MqttError, match="Disconnected during message iteration"):
+                while len(received) < count // 2:
+                    received.append(await anext(client.messages))
+                while client._client.is_connected():  # pylint: disable=protected-access
+                    await asyncio.sleep(0.001)
+                received.extend(client.take_messages())
+                await anext(client.messages)
+        assert [message.payload for message in received] == [b"%03d" % i for i in range(count)]
+
+    run_with_broker(send_messages, session)

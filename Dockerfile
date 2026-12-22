@@ -6,6 +6,7 @@ ARG WORKER_USER_ID=5555
 ENV APP_USER=worker \
     APP_USER_ID=${WORKER_USER_ID} \
     WORK_DIR=/app \
+    QUEUE_DIRECTORY=/data \
     VIRTUAL_ENV=/opt/venv \
     PYTHON_VERSION=3.14.11 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -78,9 +79,11 @@ FROM base AS prod
 LABEL maintainer="Patrick Baus <patrick.baus@physik.tu-darmstadt.de>" \
       description="Kraken sensor data aggregator."
 
-# Add an unprivileged user with a fixed UID/GID (useful for mounted secrets)
+# Add an unprivileged user with a fixed UID/GID (useful for mounted secrets). It owns the directory of the saved events,
+# and a new volume mounted there gets the same owner.
 RUN addgroup -g ${APP_USER_ID} ${APP_USER} \
-    && adduser -D -u ${APP_USER_ID} -G ${APP_USER} ${APP_USER}
+    && adduser -D -u ${APP_USER_ID} -G ${APP_USER} ${APP_USER} \
+    && install -d -o ${APP_USER} -g ${APP_USER} ${QUEUE_DIRECTORY}
 
 # Only build the production image if the tests passed
 COPY --from=test /tmp/tests-passed /tmp/tests-passed
@@ -113,7 +116,8 @@ FROM base AS dev
 
 RUN apk add --no-cache git \
     && addgroup -g ${APP_USER_ID} ${APP_USER} \
-    && adduser -D -u ${APP_USER_ID} -G ${APP_USER} ${APP_USER}
+    && adduser -D -u ${APP_USER_ID} -G ${APP_USER} ${APP_USER} \
+    && install -d -o ${APP_USER} -g ${APP_USER} ${QUEUE_DIRECTORY}
 
 # Copy virtual environment from builder
 COPY --from=builder_dev $VIRTUAL_ENV $VIRTUAL_ENV
