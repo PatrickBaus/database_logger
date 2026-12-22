@@ -1,0 +1,95 @@
+"""
+Tests for the MQTT client against a fake broker, that closes the connection at a bad moment.
+"""
+
+import asyncio
+import gc
+import socket
+from unittest.mock import Mock
+
+import aiomqtt
+import pytest
+
+from mqtt_client import MqttClient
+from tests.helpers import TEST_TIMEOUT
+
+CONNACK = b"\x20\x02\x00\x00"
+
+
+async def reject_subscription(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Accept the connection, reject the subscription and close the connection right away, like RabbitMQ."""
+    await reader.read(1024)
+    writer.write(CONNACK)
+    subscribe = await reader.read(1024)
+    writer.write(b"\x90\x03" + subscribe[2:4] + b"\x80")
+    writer.close()
+
+
+async def drop_connection(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Accept the connection and close it right away."""
+    await reader.read(1024)
+    writer.write(CONNACK)
+    writer.close()
+
+
+def run_with_broker(broker, session) -> None:
+    """Run the session with a client connected to the broker, then let asyncio report the errors nobody looked at."""
+
+    async def scenario() -> None:
+        async with asyncio.timeout(TEST_TIMEOUT):
+            async with await asyncio.start_server(broker, "127.0.0.1", 0) as server:
+                await session(MqttClient("127.0.0.1", server.sockets[0].getsockname()[1]))
+                gc.collect()
+                await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+
+
+def test_the_broker_closes_the_connection_while_the_client_disconnects(caplog):
+    """No traceback is logged, if the socket is closed, before the event loop can watch it."""
+
+    async def session(client: MqttClient) -> None:
+        async with client:
+            await client.subscribe("sensors/#")
+
+    run_with_broker(reject_subscription, session)
+
+    assert not caplog.records
+
+
+def test_the_connection_is_lost_before_the_client_disconnects(caplog):
+    """The reason of a lost connection is not reported by asyncio as an exception, that was never retrieved."""
+
+    async def session(client: MqttClient) -> None:
+        async with client:
+            while client._client.is_connected():  # pylint: disable=protected-access
+                await asyncio.sleep(0.01)
+            with pytest.raises(aiomqtt.MqttCodeError):
+                await client.subscribe("sensors/#")
+
+    run_with_broker(drop_connection, session)
+
+    assert not caplog.records
+
+
+def test_an_error_when_sending_is_raised(caplog):
+    """If sending fails, the client raises the error, where it waits for messages. Only the first error counts."""
+
+    async def scenario() -> None:
+        client = MqttClient("broker.example")
+        paho = Mock()
+        paho.loop_write.side_effect = [BrokenPipeError("first"), BrokenPipeError("second")]
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            client._on_socket_register_write(paho, None, ours)  # pylint: disable=protected-access
+            async with asyncio.timeout(TEST_TIMEOUT):
+                while paho.loop_write.call_count < 2:
+                    await asyncio.sleep(0)
+                with pytest.raises(aiomqtt.MqttError) as error:
+                    await anext(client.messages)
+            asyncio.get_running_loop().remove_writer(ours)
+        assert str(error.value.__cause__) == "first"
+
+    asyncio.run(scenario())
+
+    assert not caplog.records

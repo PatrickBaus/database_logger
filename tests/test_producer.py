@@ -14,6 +14,7 @@ from paho.mqtt.enums import MQTTErrorCode
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.reasoncodes import ReasonCode
 
+import database_logger
 from database_logger import DatabaseLogger
 from tests.helpers import TEST_TIMEOUT, run_until
 from typedefs import MQTTParams
@@ -40,7 +41,7 @@ class Session:
 
 class FakeClient:
     """
-    A stand-in for `aiomqtt.Client`, that plays the script of a session.
+    A stand-in for `MqttClient`, that plays the script of a session.
     """
 
     def __init__(self, broker: "FakeBroker", session: Session | None, **kwargs):
@@ -106,7 +107,7 @@ class FakeBroker:  # pylint: disable=too-few-public-methods
         self.exhausted = asyncio.Event()
 
     def connect(self, **kwargs) -> FakeClient:
-        """Replaces `aiomqtt.Client()`."""
+        """Replaces `MqttClient()`."""
         client = FakeClient(self, self.__sessions.pop(0) if self.__sessions else None, **kwargs)
         self.clients.append(client)
         return client
@@ -192,7 +193,7 @@ def run_producer(monkeypatch, broker: FakeBroker, mqtt_config: MQTTParams | None
     list
         The events put into the queue by the producer.
     """
-    monkeypatch.setattr(aiomqtt, "Client", broker.connect)
+    monkeypatch.setattr(database_logger, "MqttClient", broker.connect)
 
     async def scenario() -> list:
         queue: asyncio.Queue = asyncio.Queue()
@@ -682,7 +683,7 @@ def test_producer_disconnects_when_cancelled(monkeypatch):
     """
     broker = FakeBroker(Session(error=disconnect_error()))
     connected = []
-    monkeypatch.setattr(aiomqtt, "Client", broker.connect)
+    monkeypatch.setattr(database_logger, "MqttClient", broker.connect)
 
     async def scenario():
         producer = asyncio.ensure_future(DatabaseLogger().mqtt_producer(create_config(), asyncio.Queue(), 0))
@@ -703,7 +704,7 @@ def test_producer_waits_for_space_in_the_queue(monkeypatch):
     Test that the producer does not drop events, if the consumers cannot keep up.
     """
     broker = FakeBroker(Session(payloads=('{"value": 1}', '{"value": 2}', '{"value": 3}')))
-    monkeypatch.setattr(aiomqtt, "Client", broker.connect)
+    monkeypatch.setattr(database_logger, "MqttClient", broker.connect)
 
     async def scenario() -> list:
         queue: asyncio.Queue = asyncio.Queue(maxsize=1)

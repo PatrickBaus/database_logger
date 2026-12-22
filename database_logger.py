@@ -50,6 +50,7 @@ from paho.mqtt.reasoncodes import ReasonCode
 
 from _version import __version__
 from logger_settings import DatabaseSettings, LogSettings, MqttSettings, StartupMigrationLoginSettings
+from mqtt_client import MqttClient
 from rollups import backfill
 from schema_migrations import (
     MigrationError,
@@ -267,7 +268,7 @@ class DatabaseLogger:
             try:
                 # Connect to the MQTT broker
                 self.__logger.info("Connecting producer to MQTT broker at '%s:%i'.", hostname, port)
-                async with aiomqtt.Client(
+                async with MqttClient(
                     hostname=hostname,
                     port=port,
                     **mqtt_config.model_dump(exclude={"hosts"}),
@@ -303,8 +304,7 @@ class DatabaseLogger:
                             )
                         # Do not stay connected to a broker, that does not send any messages. Leave the connection and
                         # try again later. RabbitMQ closes the connection itself after rejecting the subscription. Give
-                        # it the time to do so, because aiomqtt logs a traceback (asyncio: "Exception in callback"), if
-                        # both sides close the connection at the same time.
+                        # it the time to do so, instead of closing the connection from both sides at the same time.
                         with suppress(aiomqtt.MqttError, TimeoutError):
                             await asyncio.wait_for(anext(client.messages), timeout=min(1.0, reconnect_interval))
                         continue
