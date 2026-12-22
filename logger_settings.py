@@ -4,12 +4,12 @@ The settings of the Kraken database logger, read from environment variables, Doc
 """
 
 import logging
-from typing import Any, Self
+from typing import Annotated, Any, Self
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
-from settings_sources import EnvSettings
+from settings_sources import REFUSE_UNREAD_FILE, EnvSettings
 from typedefs import (
     DEFAULT_DATABASE_COMMAND_TIMEOUT,
     DatabaseParams,
@@ -20,6 +20,13 @@ from typedefs import (
 
 # The default of DATABASE_NAME
 DEFAULT_DATABASE_NAME = "sensors"
+
+# The user and the password of a login. A secret file, that is set, must give a value: otherwise an optional login would
+# be missing without an error.
+LoginUser = Annotated[str, REFUSE_UNREAD_FILE]
+LoginPassword = Annotated[SecretStr, REFUSE_UNREAD_FILE]
+OptionalLoginUser = Annotated[str | None, REFUSE_UNREAD_FILE]
+OptionalLoginPassword = Annotated[SecretStr | None, REFUSE_UNREAD_FILE]
 
 
 def _secret(value: SecretStr | None) -> str | None:
@@ -50,8 +57,8 @@ class MqttSettings(EnvSettings):
 
     host: str
     client_id: str | None = None
-    client_user: str | None = None
-    client_password: SecretStr | None = None
+    client_user: OptionalLoginUser = None
+    client_password: OptionalLoginPassword = None
 
     @field_validator("host")
     @classmethod
@@ -111,8 +118,8 @@ class DatabaseSettings(DatabaseServerSettings):
     DATABASE_PASSWORD.
     """
 
-    user: str
-    password: SecretStr
+    user: LoginUser
+    password: LoginPassword
 
     def parameters(self) -> DatabaseParams:
         """Return the parameters of the connection to the database."""
@@ -135,8 +142,8 @@ class MigrationLoginSettings(EnvSettings):
 
     model_config = SettingsConfigDict(env_prefix="MIGRATION_DATABASE_", title="MIGRATION_DATABASE_*")
 
-    user: str
-    password: SecretStr
+    user: LoginUser
+    password: LoginPassword
 
     def parameters(self, server: DatabaseServerSettings) -> DatabaseParams:
         """Return the parameters of the connection to the database `server` with this login."""
@@ -152,8 +159,8 @@ class StartupMigrationLoginSettings(EnvSettings):
 
     model_config = SettingsConfigDict(env_prefix="MIGRATION_DATABASE_", title="MIGRATION_DATABASE_*")
 
-    user: str | None = None
-    password: SecretStr | None = None
+    user: OptionalLoginUser = None
+    password: OptionalLoginPassword = None
 
     @model_validator(mode="after")
     def validate_login(self) -> Self:

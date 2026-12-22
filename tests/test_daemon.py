@@ -433,23 +433,23 @@ def test_run_with_unreadable_secret_file(name, create_secret_file, environment, 
     assert "0xff" not in caplog.text
 
 
-@pytest.mark.parametrize("name", ["DATABASE_USER", "DATABASE_PASSWORD"])
-def test_run_with_unreadable_secret_file_of_required_setting(name, environment, tmp_path, caplog):
+@pytest.mark.parametrize("name", SECRETS)
+def test_run_with_unreadable_secret_file_of_a_login(name, environment, tmp_path, caplog):
     """
-    Test that the logger does not start, if the secrets file of a required setting cannot be read and the environment
-    variable is not set either.
+    Test that the logger does not start, if the secrets file of a login cannot be read and the environment variable is
+    not set either.
     """
     environment.setenv(f"{name}_FILE", str(tmp_path / "my_secret_file"))
-    environment.delenv(name)
+    environment.delenv(name, raising=False)
     workers = Workers(environment)
 
     assert asyncio.run(main()) == 1
 
     assert not workers.producers
     assert not workers.consumers
-    assert get_log(caplog)[3:] == [(logging.CRITICAL, f"{CANNOT_START}\n  {name}: not set")]
-    assert caplog.records[3].levelno == logging.WARNING
-    assert caplog.records[3].getMessage().startswith(f"Ignoring {name}_FILE: cannot read ")
+    ((level, message),) = get_log(caplog)[3:]
+    assert level == logging.CRITICAL
+    assert message.startswith(f"{CANNOT_START}\n  {name}: {name}_FILE is set, but ")
 
 
 @pytest.mark.parametrize("name", SECRETS)
