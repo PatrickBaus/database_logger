@@ -165,7 +165,7 @@ def test_a_disabled_migration_is_checked_on_each_run(postgres_database, tmp_path
     with caplog.at_level(logging.INFO):
         run_with_connection(postgres_database, lambda conn: migrate(conn, path=path))
 
-    assert log(caplog)[:2] == [(logging.INFO, "The sensor data database is up to date."), PENDING]
+    assert log(caplog)[:2] == [(logging.INFO, f"The sensor data database is up to date at {ADD_GADGETS}."), PENDING]
 
 
 def test_a_failing_dry_run_of_a_disabled_migration_is_only_logged(postgres_database, tmp_path, caplog):

@@ -131,7 +131,9 @@ def test_migrations_are_applied_in_order(postgres_database, tmp_path, caplog):
 
     run_with_connection(postgres_database, scenario)
 
-    assert [record.getMessage() for record in caplog.records] == ["The sensor data database is up to date."]
+    assert [record.getMessage() for record in caplog.records] == [
+        f"The sensor data database is up to date at {ADD_LABEL}."
+    ]
 
 
 def test_migrations_are_logged(postgres_database, tmp_path, caplog):
@@ -505,7 +507,7 @@ def test_concurrent_runs_apply_each_migration_once(postgres_database, tmp_path, 
         )
         == 1
     )
-    assert messages.count("The sensor data database is up to date.") == 1
+    assert messages.count(f"The sensor data database is up to date at {ADD_GADGETS}.") == 1
 
 
 def test_migration_waits_for_the_lock(postgres_database, tmp_path):

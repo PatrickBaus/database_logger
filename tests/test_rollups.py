@@ -68,7 +68,7 @@ def test_the_rollups_are_filled_one_week_at_a_time(postgres_database, caplog):
 
     raw, five_minutes, hourly = run_with_connection(postgres_database, filled)
     assert raw == five_minutes == hourly
-    progress = messages(caplog)[:-1]
+    progress = messages(caplog)[1:-1]  # Between the start and the summary
     five_minute_progress = [message for message in progress if "readings_b_5m" in message]
     # The 5-minute rollup first. Its source starts with the chunk, that holds the time 20 days ago: 3 or 4 weeks.
     assert progress[: len(five_minute_progress)] == five_minute_progress
@@ -96,7 +96,7 @@ def test_the_weeks_up_to_date_are_only_checked(postgres_database, caplog):
         run_with_connection(postgres_database, backfill)
     refreshed, total = summary(caplog)
     assert refreshed == 0 and total > 0
-    assert all(message.startswith("Checked ") for message in messages(caplog)[:-1])
+    assert all(message.startswith("Checked ") for message in messages(caplog)[1:-1])
 
     run_sql(postgres_database, "INSERT INTO readings VALUES (now() - INTERVAL '15 days' + INTERVAL '7 seconds', 1)")
     caplog.clear()
@@ -114,7 +114,7 @@ def test_the_progress_can_be_logged_as_debug(postgres_database, caplog):
     with caplog.at_level(logging.INFO, logger="rollups"):
         run_with_connection(postgres_database, lambda conn: backfill(conn, progress_level=logging.DEBUG))
 
-    assert len(messages(caplog)) == 1
+    assert len(messages(caplog)) == 2  # The start and the summary
     summary(caplog)
 
 
@@ -125,7 +125,7 @@ def test_backfill_without_data(postgres_database, caplog):
     with caplog.at_level(logging.INFO, logger="rollups"):
         run_with_connection(postgres_database, backfill)
 
-    assert messages(caplog)[:2] == [
+    assert messages(caplog)[1:3] == [
         "There is no data to fill public.readings_b_5m with.",
         "There is no data to fill public.readings_a_1h with.",
     ]
@@ -163,7 +163,7 @@ def test_the_logger_fills_the_rollups_in_the_background(postgres_database, caplo
 
     raw, _, hourly = run_with_connection(postgres_database, filled)
     assert raw == hourly
-    assert len(messages(caplog)) == 1
+    assert len(messages(caplog)) == 2  # The start and the summary
     summary(caplog)
 
 
