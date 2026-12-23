@@ -178,11 +178,15 @@ to a cluster. The hosts are cycled through until a connection is successful. The
  - `hostname:port` (e.g. `my-mqtt-broker:1883`)
  - `hostname1,hostname2` (e.g. `my-mqtt-broker1,my-mqtt-broker2`)
  - `hostname1:port1,hostname2` (e.g. `my-mqtt-broker1:1234,my-mqtt-broker2`)
+ - `mqtts://hostname` or `mqtts://hostname:port` for an encrypted connection (e.g. `mqtts://my-mqtt-broker`)
 
 If a list of hostnames is given, the hosts must be separated by commas. Each host can have a different port or use the
-default port. If no port is specified, the default port `1883` is used.
+default port. If no port is specified, the default port `1883` is used, or `8883` with `mqtts://`.
 
-Do not put credentials into this variable (e.g. `user:password@hostname` or an `mqtt://` URL). They belong in
+With `mqtts://`, the certificate of the broker is checked. If your own certificate authority signed it, set the
+environment variable `SSL_CERT_FILE` to a file with the trusted certificates. It is not read from the `.env` file.
+
+Do not put credentials into this variable (e.g. `user:password@hostname`). They belong in
 `MQTT_CLIENT_USER` and `MQTT_CLIENT_PASSWORD` or their `_FILE` variants. If a host is not valid, the log
 only says which host of the list it is when the logger starts. The host itself is never shown, to keep a misplaced
 password out of the log.
@@ -205,6 +209,10 @@ secrets will take precedence.
 ### `MQTT_CLIENT_PASSWORD_FILE`
 The mount point of the Docker secret from which the `MQTT_CLIENT_PASSWORD` will be read. It works the same way as
 [`DATABASE_PASSWORD_FILE`](#database_password_file).
+
+### `MQTT_TLS_INSECURE`
+For testing only: `true` turns off the check of the certificate with `mqtts://`. Anyone on the network can then pose as
+the broker and read the password. The default is `false`.
 
 ### `MQTT_CLIENT_ID`
 If the [MQTT](https://en.wikipedia.org/wiki/MQTT) broker supports persistent sessions an `MQTT_CLIENT_ID` can be set to
