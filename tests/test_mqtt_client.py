@@ -34,6 +34,14 @@ async def drop_connection(reader: asyncio.StreamReader, writer: asyncio.StreamWr
     writer.close()
 
 
+async def accept_connection(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Accept the connection and keep it, until the client disconnects."""
+    await reader.read(1024)
+    writer.write(CONNACK)
+    await reader.read(1024)
+    writer.close()
+
+
 def asyncio_errors(caplog) -> list[str]:
     """Return the errors, that asyncio reports, because nobody has handled them."""
     return [record.getMessage() for record in caplog.records if record.name == "asyncio"]
@@ -108,6 +116,33 @@ def test_the_connection_is_lost_while_the_client_connects(caplog):
         await asyncio.sleep(0)
 
     asyncio.run(scenario())
+
+    assert not asyncio_errors(caplog)
+
+
+def test_the_client_is_cancelled_while_it_disconnects(caplog):
+    """A task, that is cancelled again while its client disconnects, does not make asyncio log an error."""
+
+    async def session(client: MqttClient) -> None:
+        connected = asyncio.Event()
+
+        async def work() -> None:
+            async with client:
+                connected.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(work())
+        await connected.wait()
+        task.cancel()
+        await asyncio.sleep(0)  # The client starts to disconnect
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client._disconnected.cancelled()  # pylint: disable=protected-access
+        while client._client.socket() is not None:  # pylint: disable=protected-access
+            await asyncio.sleep(0.01)
+
+    run_with_broker(accept_connection, session)
 
     assert not asyncio_errors(caplog)
 
