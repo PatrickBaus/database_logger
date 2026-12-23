@@ -31,6 +31,7 @@ ENVIRONMENT_VARIABLES = (
     "DATABASE_USER",
     "DATABASE_USER_FILE",
     "MQTT_CLIENT_ID",
+    "MQTT_TLS_INSECURE",
     "MQTT_CLIENT_ID_FILE",
     "MQTT_CLIENT_PASSWORD",
     "MQTT_CLIENT_PASSWORD_FILE",
@@ -157,6 +158,31 @@ def test_run_starts_workers(environment, caplog):
             "from the MQTT server.",
         ),
     ]
+
+
+@pytest.mark.parametrize(
+    ["hosts", "value", "insecure", "warns"],
+    [
+        ["mqtts://broker1", None, False, False],  # The certificate is checked by default
+        ["mqtts://broker1", "false", False, False],
+        ["broker1,mqtts://broker2", "true", True, True],
+        ["broker1,broker2", "true", True, False],  # There is no certificate to check
+    ],
+)
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
+def test_run_without_checking_the_certificates(hosts, value, insecure, warns, environment, caplog):
+    """
+    Test that the logger warns, if the certificates of the brokers are not checked.
+    """
+    environment.setenv("MQTT_HOST", hosts)
+    if value is not None:
+        environment.setenv("MQTT_TLS_INSECURE", value)
+    workers = Workers(environment)
+
+    asyncio.run(DatabaseLogger().run())
+
+    assert [config.tls_insecure for _, config in workers.producers] == [insecure]
+    assert any("MQTT_TLS_INSECURE" in message for _, message in get_log(caplog)) == warns
 
 
 def test_run_with_optional_settings(environment, tmp_path, caplog):
@@ -294,6 +320,8 @@ def test_run_with_empty_optional_setting(name, environment):
     [
         ["MQTT_HOST", "kraken:{secret}@broker:1883"],
         ["MQTT_HOST", "mqtt://kraken:{secret}@broker"],
+        ["MQTT_HOST", "mqtts://kraken:{secret}@broker"],
+        ["MQTT_HOST", "{secret}://broker"],
         ["MQTT_HOST", "{secret}@broker"],
         ["MQTT_HOST", "kraken:{secret}"],
         ["MQTT_HOST", "kraken:{secret}:1883"],

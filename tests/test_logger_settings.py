@@ -68,6 +68,7 @@ def test_the_names_of_the_variables():
         "MQTT_CLIENT_PASSWORD",
         "MQTT_CLIENT_USER",
         "MQTT_HOST",
+        "MQTT_TLS_INSECURE",
         "QUEUE_DIRECTORY",
         "MIGRATION_DATABASE_USER",
         "MIGRATION_DATABASE_PASSWORD",

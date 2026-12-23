@@ -305,7 +305,7 @@ class DatabaseLogger:
         previous_reconnect_attempt = asyncio.get_running_loop().time() - reconnect_interval
         # Iterate over the list of hostnames until the end of time. The list is never empty, so the loop does not end
         # and there is no branch to the end of the function, that could be covered.
-        for hostname, port in itertools.cycle(mqtt_config.hosts):  # pragma: no branch
+        for broker in itertools.cycle(mqtt_config.hosts):  # pragma: no branch
             # Wait for at least reconnect_interval before connecting again
             timeout = self._calculate_timeout(previous_reconnect_attempt, reconnect_interval)
             if round(timeout) > 0:  # Do not print '0 s' as this is confusing, Waiting for less than a second is OK.
@@ -315,15 +315,16 @@ class DatabaseLogger:
 
             try:
                 # Connect to the MQTT broker
-                self.__logger.info("Connecting producer to MQTT broker at '%s:%i'.", hostname, port)
+                self.__logger.info("Connecting producer to MQTT broker at '%s'.", broker)
                 async with self.mqtt_connector(
                     output_queue,
-                    hostname=hostname,
-                    port=port,
-                    **mqtt_config.model_dump(exclude={"hosts"}),
+                    hostname=broker.hostname,
+                    port=broker.port,
+                    tls_context=broker.tls_context(mqtt_config.tls_insecure),
+                    **mqtt_config.model_dump(exclude={"hosts", "tls_insecure"}),
                     clean_session=not bool(mqtt_config.identifier),
                 ) as client:
-                    self.__logger.info("Successfully connected producer to MQTT broker at '%s:%i'.", hostname, port)
+                    self.__logger.info("Successfully connected producer to MQTT broker at '%s'.", broker)
                     # aiomqtt does not raise, if the broker rejects the subscription. It returns the reason codes of the
                     # SUBACK packet, one per topic. With the callback API of paho-mqtt used by aiomqtt, these are
                     # ReasonCode objects for all versions of the MQTT protocol.
@@ -334,10 +335,9 @@ class DatabaseLogger:
                             # the user must not read the topic.
                             is_permission_error = reasons[0].getName() in ("Unspecified error", "Not authorized")
                             self.__logger.error(
-                                "MQTT server (%s:%i) rejected the subscription to 'sensors/#': %s (code %i).%s"
+                                "MQTT server (%s) rejected the subscription to 'sensors/#': %s (code %i).%s"
                                 " Retrying.",
-                                hostname,
-                                port,
+                                broker,
                                 reasons[0].getName(),
                                 reasons[0].value,
                                 " Check the permissions of the MQTT user." if is_permission_error else "",
@@ -346,10 +346,9 @@ class DatabaseLogger:
                             # A SUBACK packet without a reason code violates the protocol. There is no telling, whether
                             # the broker has accepted the subscription, so do not rely on it.
                             self.__logger.error(
-                                "MQTT server (%s:%i) did not tell, whether it accepted the subscription to"
+                                "MQTT server (%s) did not tell, whether it accepted the subscription to"
                                 " 'sensors/#'. Retrying.",
-                                hostname,
-                                port,
+                                broker,
                             )
                         # Do not stay connected to a broker, that does not send any messages. Leave the connection and
                         # try again later. RabbitMQ closes the connection itself after rejecting the subscription. Give
@@ -374,9 +373,8 @@ class DatabaseLogger:
                 # credentials.
                 is_login_error = reason.getName() in ("Bad user name or password", "Not authorized")
                 self.__logger.error(
-                    "MQTT server (%s:%i) rejected the connection: %s (code %i).%s Retrying.",
-                    hostname,
-                    port,
+                    "MQTT server (%s) rejected the connection: %s (code %i).%s Retrying.",
+                    broker,
                     reason.getName(),
                     exc.rc.value if isinstance(exc.rc, ReasonCode) else exc.rc,
                     " Check MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD." if is_login_error else "",
@@ -393,7 +391,7 @@ class DatabaseLogger:
                     error = "Unknown error"
                 else:
                     error = f"{error_string(code).rstrip('.')} (code {int(code)})"
-                self.__logger.error("MQTT server (%s:%i) error: %s. Reconnecting.", hostname, port, error)
+                self.__logger.error("MQTT server (%s) error: %s. Reconnecting.", broker, error)
             except aiomqtt.MqttError as exc:
                 # aiomqtt converts the OSError raised when opening the socket to an MqttError (raise ... from None),
                 # which only has the message of the OSError. The OSError itself is still available as its context.
@@ -411,31 +409,27 @@ class DatabaseLogger:
                     # it is. This is an "Unspecified error". Any other reason (e.g. "Keep alive timeout") is logged.
                     is_unspecified = reason.getName() == "Unspecified error"
                     self.__logger.error(
-                        "Connection to MQTT server (%s:%i) lost%s. Reconnecting.",
-                        hostname,
-                        port,
+                        "Connection to MQTT server (%s) lost%s. Reconnecting.",
+                        broker,
                         "" if is_unspecified else f": {reason.getName()}",
                     )
                 elif isinstance(exc.__context__, ConnectionRefusedError):
                     self.__logger.warning(
-                        "Connection refused by MQTT server (%s:%i). Retrying.",
-                        hostname,
-                        port,
+                        "Connection refused by MQTT server (%s). Retrying.",
+                        broker,
                     )
                 elif str(exc) == "Operation timed out":
                     # Raised by aiomqtt if the broker does not answer in time, e.g. when connecting or subscribing
                     self.__logger.warning(
-                        "Connection to MQTT server (%s:%i) timed out. Retrying.",
-                        hostname,
-                        port,
+                        "Connection to MQTT server (%s) timed out. Retrying.",
+                        broker,
                     )
                 elif isinstance(exc.__context__, OSError):
                     # Any other error of the socket, e.g. the hostname cannot be resolved or there is no route to the
                     # host. This must be tested after the timeout, because its context is a TimeoutError (an OSError).
                     self.__logger.warning(
-                        "Connection to MQTT server (%s:%i) failed: %s. Retrying.",
-                        hostname,
-                        port,
+                        "Connection to MQTT server (%s) failed: %s. Retrying.",
+                        broker,
                         exc,
                     )
                 else:
@@ -890,6 +884,12 @@ class DatabaseLogger:
             self.__logger.warning("LOG_LEVEL is neither the name of a log level nor a number. Using INFO instead.")
         mqtt_config: MQTTParams = mqtt_settings.parameters()
         database_config: DatabaseParams = database_settings.parameters()
+
+        if mqtt_config.tls_insecure and any(broker.tls for broker in mqtt_config.hosts):
+            self.__logger.warning(
+                "MQTT_TLS_INSECURE is set: the certificates of the MQTT brokers are not checked. Use it for testing"
+                " only."
+            )
 
         if mqtt_config.identifier is None:
             self.__logger.warning(

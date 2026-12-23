@@ -43,8 +43,9 @@ def _login_parameters(server: "DatabaseServerSettings", user: str, password: Sec
 
 class MqttSettings(EnvSettings):
     """
-    The MQTT broker: MQTT_HOST, a comma-separated list of host[:port], the optional login and the optional client id
-    MQTT_CLIENT_ID, which enables a persistent session. A login, that is only half set, is refused.
+    The MQTT broker: MQTT_HOST, a comma-separated list of host[:port], with TLS mqtts://host[:port], the optional login
+    and the optional client id MQTT_CLIENT_ID, which enables a persistent session. A login, that is only half set, is
+    refused. MQTT_TLS_INSECURE turns off the check of the certificates, for testing only.
     """
 
     model_config = SettingsConfigDict(env_prefix="MQTT_", title="MQTT_*")
@@ -53,6 +54,7 @@ class MqttSettings(EnvSettings):
     client_id: str | None = None
     client_user: str | None = None
     client_password: SecretStr | None = None
+    tls_insecure: bool = False
 
     @field_validator("host")
     @classmethod
@@ -81,6 +83,7 @@ class MqttSettings(EnvSettings):
                 "identifier": self.client_id,
                 "username": self.client_user,
                 "password": _secret(self.client_password),
+                "tls_insecure": self.tls_insecure,
             }
         )
 

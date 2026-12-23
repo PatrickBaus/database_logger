@@ -5,6 +5,7 @@ Tests for the MQTT producer, that reads the events from the MQTT broker.
 import asyncio
 import logging
 import socket
+import ssl
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -285,12 +286,46 @@ def test_producer_connection_parameters(identifier, clean_session, monkeypatch):
         {
             "hostname": "broker",
             "port": 1884,
+            "tls_context": None,
             "identifier": identifier,
             "username": "user",
             "password": "secret",
             "clean_session": clean_session,
         }
     ]
+
+
+def test_producer_encrypts_the_connection(monkeypatch, caplog):
+    """
+    Test that the certificate of the broker and its hostname are checked, if the scheme of the broker is mqtts://.
+    """
+    broker = FakeBroker()
+
+    with caplog.at_level(logging.INFO):
+        run_producer(monkeypatch, broker, create_config("mqtts://broker"))
+
+    client = broker.clients[0]
+    context = client.kwargs["tls_context"]
+    assert (client.kwargs["hostname"], client.kwargs["port"]) == ("broker", 8883)
+    assert (context.verify_mode, context.check_hostname) == (ssl.CERT_REQUIRED, True)
+    assert get_log(caplog)[0] == (logging.INFO, "Connecting producer to MQTT broker at 'mqtts://broker:8883'.")
+
+
+def test_producer_accepts_any_certificate_if_told_to(monkeypatch):
+    """
+    Test that neither the certificate of the broker nor its hostname are checked with the switch for testing.
+    """
+    broker = FakeBroker()
+
+    run_producer(
+        monkeypatch,
+        broker,
+        MQTTParams(hosts="mqtts://broker", identifier=None, username=None, password=None, tls_insecure=True),
+    )
+
+    context = broker.clients[0].kwargs["tls_context"]
+    assert (context.verify_mode, context.check_hostname) == (ssl.CERT_NONE, False)
+    assert "tls_insecure" not in broker.clients[0].kwargs
 
 
 def test_producer_cycles_through_hosts(monkeypatch, caplog, sleep_delays):
@@ -497,6 +532,13 @@ def test_producer_does_not_log_short_delays(monkeypatch, caplog, sleep_delays):
             socket_error(socket.gaierror(-2, "Name or service not known")),
             logging.WARNING,
             "Connection to MQTT server (broker:1883) failed: [Errno -2] Name or service not known. Retrying.",
+            False,
+        ],
+        # The certificate of the broker is not trusted
+        [
+            socket_error(ssl.SSLCertVerificationError(1, "certificate verify failed")),
+            logging.WARNING,
+            "Connection to MQTT server (broker:1883) failed: certificate verify failed. Retrying.",
             False,
         ],
         [
