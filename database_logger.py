@@ -878,7 +878,7 @@ class DatabaseLogger:
         # Read the environment variables, the secret files (NAME_FILE) and the .env file
         try:
             # The log is already configured, its settings are only checked
-            mqtt_settings, database_settings, migration_settings, queue_settings, _ = load_settings(
+            mqtt_settings, database_settings, migration_settings, queue_settings, log_settings = load_settings(
                 MqttSettings, DatabaseSettings, StartupMigrationLoginSettings, QueueSettings, LogSettings
             )
         except SettingsError as exc:
@@ -886,6 +886,8 @@ class DatabaseLogger:
             # variables, but not their values, which might be secrets.
             self.__logger.critical("Cannot start the Kraken logger. %s", exc)
             return 1
+        if log_settings.log_level is None:
+            self.__logger.warning("LOG_LEVEL is neither the name of a log level nor a number. Using INFO instead.")
         mqtt_config: MQTTParams = mqtt_settings.parameters()
         database_config: DatabaseParams = database_settings.parameters()
 
@@ -979,7 +981,7 @@ async def main() -> int:
 
 
 def configure_logging() -> None:
-    """Configure the log with the level of the settings (LOG_LEVEL). `DatabaseLogger.run()` reports an invalid one."""
+    """Configure the log with the level of the settings (LOG_LEVEL). `DatabaseLogger.run()` reports an unknown one."""
     logging.basicConfig(
         format="%(asctime)s.%(msecs)03d %(levelname)-8s %(message)s",
         level=LogSettings.read_level(),

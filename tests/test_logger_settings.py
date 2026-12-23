@@ -159,14 +159,11 @@ def test_parse_log_level(log_level, result):
 
 
 def test_an_unknown_log_level(environment):
-    """An unknown log level is an error. The message does not show the value."""
-    environment.setenv("LOG_LEVEL", "hidden-value")
+    """An unknown log level is None, and INFO is used instead."""
+    environment.setenv("LOG_LEVEL", "unknown")
 
-    with pytest.raises(SettingsError) as error:
-        load_settings(LogSettings)
-
-    assert [name for name, _ in error.value.errors] == ["LOG_LEVEL"]
-    assert "hidden-value" not in str(error.value)
+    assert read_settings(LogSettings).log_level is None
+    assert LogSettings.read_level() == logging.INFO
 
 
 def test_the_settings_of_migrate_py(environment):

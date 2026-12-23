@@ -184,7 +184,7 @@ class QueueSettings(EnvSettings):
     directory: Path | None = None
 
 
-def parse_log_level(log_level: int | str) -> int:
+def parse_log_level(log_level: int | str) -> int | None:
     """
     Parse the log level, which may be a number or the name of a level.
 
@@ -195,35 +195,28 @@ def parse_log_level(log_level: int | str) -> int:
 
     Returns
     -------
-    int
-        The log level as defined by the standard library
-
-    Raises
-    ------
-    ValueError
-        If there is no log level with that name
+    int or None
+        The log level as defined by the standard library, None if there is no log level with that name
     """
     try:
         return int(log_level)
     except ValueError:
         level = logging.getLevelName(str(log_level).upper())
-    if isinstance(level, int):
-        return level
-    raise ValueError("Not a log level. Use DEBUG, INFO, WARNING, ERROR, CRITICAL or a number.")
+    return level if isinstance(level, int) else None
 
 
 class LogSettings(EnvSettings):
     """
-    The log level: LOG_LEVEL, a name like "INFO" or a number.
+    The log level: LOG_LEVEL, a name like "INFO" or a number. It is None, if the name is unknown.
     """
 
-    log_level: Annotated[int, BeforeValidator(parse_log_level)] = logging.INFO
+    log_level: Annotated[int | None, BeforeValidator(parse_log_level)] = logging.INFO
 
     @classmethod
     def read_level(cls) -> int:
-        """Return the log level of the settings, or INFO, if it is not valid, so that the error can be logged."""
+        """Return the log level of the settings, or INFO, if they give none, so that the problem can be logged."""
         try:
             (settings,) = load_settings(cls)
         except SettingsError:
             return logging.INFO
-        return settings.log_level
+        return logging.INFO if settings.log_level is None else settings.log_level
