@@ -17,10 +17,9 @@ the settings of a program from :class:`EnvSettings`:
   ``MQTT_CLIENT_USER``, then from a ``.env`` file in the working directory, then the default is used.
 * Secrets can be given in files, following the Docker secrets convention: if ``NAME_FILE`` is set, e.g.
   ``MQTT_CLIENT_PASSWORD_FILE=/run/secrets/mqtt_password``, the value is read from that file, without the line break
-  at its end. The file is preferred over ``NAME``. A file, that cannot be read, is ignored with a warning, and
-  ``NAME`` or the default is used instead. Files are read every time the settings are loaded, not cached.
-* Declare the user and the password of a login as ``Annotated[..., REFUSE_UNREAD_FILE]``. If ``NAME_FILE`` is set, but
-  neither the file nor ``NAME`` gives a value, this is an error instead of a missing login.
+  at its end. The file is preferred over ``NAME``. If the file cannot be read or is empty, ``NAME`` is used instead,
+  with a warning. If ``NAME`` is not set either, this is an error, the default is not used. Files are read every time
+  the settings are loaded, not cached.
 * An empty value means "not set": ``MQTT_CLIENT_USER=`` gives the default, e.g. None.
 * Declare passwords as ``SecretStr``, so that they are never shown, e.g. in a log or a traceback.
 * :func:`read_settings` reads one group of settings, typed for the type checker.
@@ -35,7 +34,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, TypeVar
 
-from pydantic import BeforeValidator, ValidationError
+from pydantic import ValidationError, field_validator
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
@@ -45,7 +44,6 @@ from pydantic_settings import (
 )
 
 __all__ = [
-    "REFUSE_UNREAD_FILE",
     "EnvSettings",
     "FileSecretsSource",
     "SettingsError",
@@ -92,17 +90,6 @@ class _UnreadFile:  # pylint: disable=too-few-public-methods
         self.reason = reason
 
 
-def _refuse_unread_file(value: Any) -> Any:
-    """Raise an error, if the secret file of the setting gives no value."""
-    if isinstance(value, _UnreadFile):
-        raise ValueError(value.reason)
-    return value
-
-
-# Marks a setting, that must have a value, if its secret file is set
-REFUSE_UNREAD_FILE = BeforeValidator(_refuse_unread_file)
-
-
 class FileSecretsSource(PydanticBaseSettingsSource):
     """
     Read the settings, whose environment variable ``NAME`` has a companion ``NAME_FILE``, from the file it names (the
@@ -116,8 +103,8 @@ class FileSecretsSource(PydanticBaseSettingsSource):
         The source of the ``.env`` file, to look up ``NAME_FILE`` in it as well
     """
 
-    # The files, that could not be read, as (variable, path, reason), so that each is only reported once
-    _reported: set[tuple[str, str, str]] = set()
+    # The files, that gave no value, as (variable, problem), so that each is only reported once
+    _reported: set[tuple[str, str]] = set()
 
     def __init__(self, settings_cls: type[BaseSettings], dotenv: DotEnvSettingsSource | None = None) -> None:
         super().__init__(settings_cls)
@@ -154,30 +141,21 @@ class FileSecretsSource(PydanticBaseSettingsSource):
         path = self.__variable(f"{name}{FILE_SUFFIX}")
         if not path:
             return None, field_name, False
-        # The file is the only source of a setting, that must have a value
-        is_needed = REFUSE_UNREAD_FILE in field.metadata and not self.__variable(name)
         try:
-            value = Path(path).read_text(encoding="utf-8")
+            # A file written with `echo secret > file` ends with a line break
+            value = Path(path).read_text(encoding="utf-8").rstrip("\r\n")
+            problem = "" if value else f"{path} is empty"
         except (OSError, UnicodeDecodeError) as exc:
             reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
-            if is_needed:
-                return _UnreadFile(f"{name}{FILE_SUFFIX} is set, but cannot read {path} ({reason})"), field_name, False
-            if (name, path, reason) not in self._reported:
-                logger.warning(
-                    "Ignoring %s%s: cannot read %s (%s). Using %s instead, if set.",
-                    name,
-                    FILE_SUFFIX,
-                    path,
-                    reason,
-                    name,
-                )
-                self._reported.add((name, path, reason))
-            return None, field_name, False
-        # A file written with `echo secret > file` ends with a line break. An empty file means "not set".
-        value = value.rstrip("\r\n")
-        if not value and is_needed:
-            return _UnreadFile(f"{name}{FILE_SUFFIX} is set, but {path} is empty"), field_name, False
-        return value or None, field_name, False
+            value, problem = "", f"cannot read {path} ({reason})"
+        if not problem:
+            return value, field_name, False
+        if not self.__variable(name):  # The file is the only source of the setting
+            return _UnreadFile(f"{name}{FILE_SUFFIX} is set, but {problem}"), field_name, False
+        if (name, problem) not in self._reported:
+            logger.warning("Ignoring %s%s: %s. Using %s instead.", name, FILE_SUFFIX, problem, name)
+            self._reported.add((name, problem))
+        return None, field_name, False
 
     def __call__(self) -> dict[str, Any]:
         # The environment is read once for all fields, and again, when the settings are loaded the next time
@@ -206,6 +184,19 @@ class EnvSettings(BaseSettings):
         extra="ignore",  # The environment and the .env file contain other variables as well
         case_sensitive=False,
     )
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def refuse_unread_file(cls, value: Any) -> Any:
+        """
+        Raise an error, if the secret file of a setting gives no value.
+
+        A ``field_validator`` of a derived class with the mode "before" would run earlier. Use
+        ``Annotated[..., BeforeValidator(...)]`` instead.
+        """
+        if isinstance(value, _UnreadFile):
+            raise ValueError(value.reason)
+        return value
 
     @classmethod
     def settings_customise_sources(  # pylint: disable=too-many-arguments,too-many-positional-arguments

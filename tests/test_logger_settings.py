@@ -16,7 +16,6 @@ from logger_settings import (
     MigrationLoginSettings,
     MqttSettings,
     QueueSettings,
-    StartupMigrationLoginSettings,
     parse_log_level,
 )
 from settings_sources import FileSecretsSource, SettingsError, env_name, load_settings, read_settings
@@ -129,12 +128,11 @@ def test_the_passwords_are_never_shown(environment):
         ["Warning", logging.WARNING],
         ["CRITICAL", logging.CRITICAL],
         ["10", logging.DEBUG],
-        ["foo", logging.INFO],
     ],
 )
 def test_the_log_level(log_level, result, environment):
     """
-    LOG_LEVEL is a name or a number of a log level. Unknown log levels and an empty value give INFO.
+    LOG_LEVEL is a name or a number of a log level. An empty value gives INFO.
     """
     if log_level is not None:
         environment.setenv("LOG_LEVEL", log_level)
@@ -151,15 +149,24 @@ def test_the_log_level(log_level, result, environment):
         ["CRITICAL", logging.CRITICAL],
         [logging.ERROR, logging.ERROR],
         ["10", logging.DEBUG],
-        ["foo", logging.INFO],
-        ["", logging.INFO],
     ],
 )
 def test_parse_log_level(log_level, result):
     """
-    Test parsing the log level from a number or a string. Unknown log levels default to INFO.
+    Test parsing the log level from a number or a string.
     """
     assert parse_log_level(log_level) == result
+
+
+def test_an_unknown_log_level(environment):
+    """An unknown log level is an error. The message does not show the value."""
+    environment.setenv("LOG_LEVEL", "hidden-value")
+
+    with pytest.raises(SettingsError) as error:
+        load_settings(LogSettings)
+
+    assert [name for name, _ in error.value.errors] == ["LOG_LEVEL"]
+    assert "hidden-value" not in str(error.value)
 
 
 def test_the_settings_of_migrate_py(environment):
@@ -200,31 +207,6 @@ def test_half_an_mqtt_login(given, missing, environment):
         " to connect without a login."
     )
     assert "hidden-value" not in str(error.value)
-
-
-@pytest.mark.parametrize("content", [None, "\n"], ids=["missing", "empty"])
-@pytest.mark.parametrize(
-    ["settings_cls", "names"],
-    [
-        [MqttSettings, ["MQTT_CLIENT_USER", "MQTT_CLIENT_PASSWORD"]],
-        [DatabaseSettings, ["DATABASE_USER", "DATABASE_PASSWORD"]],
-        [MigrationLoginSettings, ["MIGRATION_DATABASE_USER", "MIGRATION_DATABASE_PASSWORD"]],
-        [StartupMigrationLoginSettings, ["MIGRATION_DATABASE_USER", "MIGRATION_DATABASE_PASSWORD"]],
-    ],
-)
-def test_a_login_from_files_without_a_value(settings_cls, names, content, environment, tmp_path):
-    """If the files of a login are set, but give no value, this is an error, even if the login is optional."""
-    environment.setenv("MQTT_HOST", "broker.example")
-    environment.setenv("DATABASE_HOST", "database.example")
-    if content is not None:
-        (tmp_path / "secret").write_text(content, encoding="utf-8")
-    for name in names:
-        environment.setenv(f"{name}_FILE", str(tmp_path / "secret"))
-
-    with pytest.raises(SettingsError) as error:
-        load_settings(settings_cls)
-
-    assert [name for name, _ in error.value.errors] == names
 
 
 def test_the_broker_without_a_login(environment):

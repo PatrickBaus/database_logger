@@ -428,18 +428,18 @@ def test_run_with_unreadable_secret_file(name, create_secret_file, environment, 
     ] == [
         (
             logging.WARNING,
-            f"Ignoring {name}_FILE: cannot read {secret_file} ({reason}). Using {name} instead, if set.",
+            f"Ignoring {name}_FILE: cannot read {secret_file} ({reason}). Using {name} instead.",
         )
     ]
     assert "my secret" not in caplog.text
     assert "0xff" not in caplog.text
 
 
-@pytest.mark.parametrize("name", SECRETS)
-def test_run_with_unreadable_secret_file_of_a_login(name, environment, tmp_path, caplog):
+@pytest.mark.parametrize("name", [name for name in ENVIRONMENT_VARIABLES if not name.endswith("_FILE")])
+def test_run_with_unreadable_file_of_an_unset_setting(name, environment, tmp_path, caplog):
     """
-    Test that the logger does not start, if the secrets file of a login cannot be read and the environment variable is
-    not set either.
+    Test that the logger does not start, if the file of any setting cannot be read and the environment variable is not
+    set either.
     """
     environment.setenv(f"{name}_FILE", str(tmp_path / "my_secret_file"))
     environment.delenv(name, raising=False)
@@ -628,8 +628,8 @@ def test_shutdown_can_be_cancelled():
 def test_entry_point(log_level, result, environment, caplog):
     """
     Test running the logger as a script: It sets up the logging with the log level of the environment and runs the
-    logger until it returns, then exits with the status returned by the logger. Here, it returns immediately, because
-    the MQTT broker is not configured.
+    logger until it returns, then exits with the status returned by the logger. An unknown log level is reported by the
+    logger, using the level INFO. Here, it returns immediately, because the MQTT broker is not configured.
     """
     environment.delenv("MQTT_HOST")
     if log_level is not None:
@@ -651,4 +651,6 @@ def test_entry_point(log_level, result, environment, caplog):
     assert [(record.name, record.levelno) for record in caplog.records] == [("__main__", logging.WARNING)] * 3 + [
         ("__main__", logging.CRITICAL)
     ]
-    assert caplog.records[3].getMessage() == f"{CANNOT_START}\n  MQTT_HOST: not set"
+    errors = caplog.records[3].getMessage().splitlines()
+    assert errors[:2] == [CANNOT_START, "  MQTT_HOST: not set"]
+    assert any(line.startswith("  LOG_LEVEL: ") for line in errors) == (log_level == "unknown")

@@ -5,12 +5,12 @@ The settings of the Kraken database logger, read from environment variables, Doc
 
 import logging
 from pathlib import Path
-from typing import Annotated, Any, Self
+from typing import Annotated, Self
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
-from settings_sources import REFUSE_UNREAD_FILE, EnvSettings
+from settings_sources import EnvSettings, SettingsError, load_settings
 from typedefs import (
     DEFAULT_DATABASE_COMMAND_TIMEOUT,
     DatabaseParams,
@@ -21,13 +21,6 @@ from typedefs import (
 
 # The default of DATABASE_NAME
 DEFAULT_DATABASE_NAME = "sensors"
-
-# The user and the password of a login. A secret file, that is set, must give a value: otherwise an optional login would
-# be missing without an error.
-LoginUser = Annotated[str, REFUSE_UNREAD_FILE]
-LoginPassword = Annotated[SecretStr, REFUSE_UNREAD_FILE]
-OptionalLoginUser = Annotated[str | None, REFUSE_UNREAD_FILE]
-OptionalLoginPassword = Annotated[SecretStr | None, REFUSE_UNREAD_FILE]
 
 
 def _secret(value: SecretStr | None) -> str | None:
@@ -58,8 +51,8 @@ class MqttSettings(EnvSettings):
 
     host: str
     client_id: str | None = None
-    client_user: OptionalLoginUser = None
-    client_password: OptionalLoginPassword = None
+    client_user: str | None = None
+    client_password: SecretStr | None = None
 
     @field_validator("host")
     @classmethod
@@ -119,8 +112,8 @@ class DatabaseSettings(DatabaseServerSettings):
     DATABASE_PASSWORD.
     """
 
-    user: LoginUser
-    password: LoginPassword
+    user: str
+    password: SecretStr
 
     def parameters(self) -> DatabaseParams:
         """Return the parameters of the connection to the database."""
@@ -143,8 +136,8 @@ class MigrationLoginSettings(EnvSettings):
 
     model_config = SettingsConfigDict(env_prefix="MIGRATION_DATABASE_", title="MIGRATION_DATABASE_*")
 
-    user: LoginUser
-    password: LoginPassword
+    user: str
+    password: SecretStr
 
     def parameters(self, server: DatabaseServerSettings) -> DatabaseParams:
         """Return the parameters of the connection to the database `server` with this login."""
@@ -160,8 +153,8 @@ class StartupMigrationLoginSettings(EnvSettings):
 
     model_config = SettingsConfigDict(env_prefix="MIGRATION_DATABASE_", title="MIGRATION_DATABASE_*")
 
-    user: OptionalLoginUser = None
-    password: OptionalLoginPassword = None
+    user: str | None = None
+    password: SecretStr | None = None
 
     @model_validator(mode="after")
     def validate_login(self) -> Self:
@@ -191,37 +184,46 @@ class QueueSettings(EnvSettings):
     directory: Path | None = None
 
 
-class LogSettings(EnvSettings):
-    """
-    The log level: LOG_LEVEL, a name like "INFO" or a number. Anything else is INFO.
-    """
-
-    log_level: int = logging.INFO
-
-    @field_validator("log_level", mode="before")
-    @classmethod
-    def validate_log_level(cls, value: Any) -> int:
-        """Parse a name or a number of a log level."""
-        return parse_log_level(value)
-
-
 def parse_log_level(log_level: int | str) -> int:
     """
-    Parse an int or string, then return its standard log level definition.
+    Parse the log level, which may be a number or the name of a level.
+
     Parameters
     ----------
     log_level: int or str
         The log level. Either a string or a number.
+
     Returns
     -------
     int
-        The log level as defined by the standard library. Returns logging.INFO as default
+        The log level as defined by the standard library
+
+    Raises
+    ------
+    ValueError
+        If there is no log level with that name
     """
     try:
-        level = int(log_level)
+        return int(log_level)
     except ValueError:
-        # parse the string
         level = logging.getLevelName(str(log_level).upper())
     if isinstance(level, int):
         return level
-    return logging.INFO  # default log level
+    raise ValueError("Not a log level. Use DEBUG, INFO, WARNING, ERROR, CRITICAL or a number.")
+
+
+class LogSettings(EnvSettings):
+    """
+    The log level: LOG_LEVEL, a name like "INFO" or a number.
+    """
+
+    log_level: Annotated[int, BeforeValidator(parse_log_level)] = logging.INFO
+
+    @classmethod
+    def read_level(cls) -> int:
+        """Return the log level of the settings, or INFO, if it is not valid, so that the error can be logged."""
+        try:
+            (settings,) = load_settings(cls)
+        except SettingsError:
+            return logging.INFO
+        return settings.log_level
