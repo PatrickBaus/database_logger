@@ -294,6 +294,8 @@ def test_run_with_empty_optional_setting(name, environment):
     [
         ["MQTT_HOST", "kraken:{secret}@broker:1883"],
         ["MQTT_HOST", "mqtt://kraken:{secret}@broker"],
+        ["MQTT_HOST", "mqtts://kraken:{secret}@broker"],
+        ["MQTT_HOST", "{secret}://broker"],
         ["MQTT_HOST", "{secret}@broker"],
         ["MQTT_HOST", "kraken:{secret}"],
         ["MQTT_HOST", "kraken:{secret}:1883"],

@@ -43,8 +43,9 @@ def _login_parameters(server: "DatabaseServerSettings", user: str, password: Sec
 
 class MqttSettings(EnvSettings):
     """
-    The MQTT broker: MQTT_HOST, a comma-separated list of host[:port], the optional login and the optional client id
-    MQTT_CLIENT_ID, which enables a persistent session. A login, that is only half set, is refused.
+    The MQTT broker: MQTT_HOST, a comma-separated list of host[:port], with TLS mqtts://host[:port], the optional login
+    and the optional client id MQTT_CLIENT_ID, which enables a persistent session. A login, that is only half set, is
+    refused.
     """
 
     model_config = SettingsConfigDict(env_prefix="MQTT_", title="MQTT_*")

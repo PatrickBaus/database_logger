@@ -3,6 +3,8 @@ Pydantic type definitions for the input validator
 """
 
 import re
+import ssl
+from typing import NamedTuple
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -15,9 +17,34 @@ HOSTNAME_REGEX = (
     r"2}|655[0-2][0-9]|6553[0-5]))?$"
 )
 
+# The optional scheme of an MQTT broker
+MQTT_SCHEME_REGEX = re.compile(r"^(mqtts?)://", re.IGNORECASE)
+# The default ports of the MQTT brokers
+MQTT_PORT = 1883
+MQTTS_PORT = 8883
+
 # The default of DATABASE_COMMAND_TIMEOUT in seconds. Writing a batch takes milliseconds, so this only limits the time a
 # consumer is stuck, if the database does not answer. It is also the time asyncpg allows for connecting by default.
 DEFAULT_DATABASE_COMMAND_TIMEOUT = 60
+
+
+class Broker(NamedTuple):
+    """An MQTT broker. As a string, it is "host:port" or, if the connection is encrypted, "mqtts://host:port"."""
+
+    hostname: str
+    port: int
+    tls: bool = False
+
+    def __str__(self) -> str:
+        return f"{'mqtts://' if self.tls else ''}{self.hostname}:{self.port}"
+
+    def tls_context(self) -> ssl.SSLContext | None:
+        """
+        Return the TLS settings of the connection, None if it is not encrypted. The certificate of the broker must be
+        valid for the hostname and signed by an authority, that the system trusts. The environment variable
+        SSL_CERT_FILE replaces the file with the trusted authorities.
+        """
+        return ssl.create_default_context() if self.tls else None
 
 
 def parse_host(host: str, default_port: int, description: str, credential_settings: str) -> tuple[str, int]:
@@ -59,9 +86,10 @@ def parse_host(host: str, default_port: int, description: str, credential_settin
     )
 
 
-def parse_mqtt_hosts(value: str) -> list[tuple[str, int]]:
+def parse_mqtt_hosts(value: str) -> list[Broker]:
     """
-    Parse the MQTT brokers, a single hostname:port string or a comma separated list of them (MQTT_HOST).
+    Parse the MQTT brokers, a single hostname:port string or a comma separated list of them (MQTT_HOST). A host with the
+    scheme mqtts:// is connected with TLS, one with mqtt:// or without a scheme is not.
 
     Parameters
     ----------
@@ -70,8 +98,8 @@ def parse_mqtt_hosts(value: str) -> list[tuple[str, int]]:
 
     Returns
     -------
-    list of tuple of str and int
-        A list of (hostname, port) tuples. The port defaults to 1883.
+    list of Broker
+        The brokers. The port defaults to 1883, with TLS to 8883.
 
     Raises
     ------
@@ -80,16 +108,17 @@ def parse_mqtt_hosts(value: str) -> list[tuple[str, int]]:
     """
     hosts = value.split(",")
     result = []
-    for index, host in enumerate(hosts, start=1):
-        result.append(
-            parse_host(
-                host.strip(),
-                default_port=1883,
-                # Only report the host, that is wrong, not the whole list
-                description="The host" if len(hosts) == 1 else f"Host {index} of the list",
-                credential_settings="MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD",
-            )
+    for index, host in enumerate(map(str.strip, hosts), start=1):
+        scheme = MQTT_SCHEME_REGEX.match(host)
+        tls = scheme is not None and scheme.group(1).lower() == "mqtts"
+        hostname, port = parse_host(
+            host[scheme.end() :] if scheme is not None else host,
+            default_port=MQTTS_PORT if tls else MQTT_PORT,
+            # Only report the host, that is wrong, not the whole list
+            description="The host" if len(hosts) == 1 else f"Host {index} of the list",
+            credential_settings="MQTT_CLIENT_USER and MQTT_CLIENT_PASSWORD",
         )
+        result.append(Broker(hostname, port, tls))
     return result
 
 
@@ -126,9 +155,8 @@ class MQTTParams(BaseModel):
 
     Parameters
     ----------
-    hosts: List of Tuple of str and int
-        A list of host:port tuples. The list contains the servers of a cluster. If no port is provided it defaults to
-        1883. If port number 0 is provided the default value of 1883 is used.
+    hosts: List of Broker
+        The servers of a cluster. If no port or port number 0 is provided, it defaults to 1883, with TLS to 8883.
     identifier: str or None
         An MQTT client id used to uniquely identify a client to persist messages.
     username: str or None
@@ -137,14 +165,14 @@ class MQTTParams(BaseModel):
         The password used for authentication. Set to None if no username is required
     """
 
-    hosts: list[tuple[str, int]]
+    hosts: list[Broker]
     identifier: str | None
     username: str | None
     password: str | None
 
     @field_validator("hosts", mode="before")
     @classmethod
-    def ensure_list_of_hosts(cls, value: str) -> list[tuple[str, int]]:
+    def ensure_list_of_hosts(cls, value: str) -> list[Broker]:
         """
         Parse
         Parameters
@@ -154,8 +182,8 @@ class MQTTParams(BaseModel):
 
         Returns
         -------
-        list of tuple of str and int
-            A list of (hostname, port) tuples.
+        list of Broker
+            The brokers.
         """
         return parse_mqtt_hosts(value)
 

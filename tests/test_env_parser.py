@@ -11,12 +11,16 @@ from typedefs import DatabaseParams, MQTTParams
 @pytest.mark.parametrize(
     ["hosts", "result"],
     [
-        ["example.com", [("example.com", 1883)]],
-        ["example.com:1234", [("example.com", 1234)]],
-        ["example1.com,example2.com", [("example1.com", 1883), ("example2.com", 1883)]],
-        ["example1.com, example2.com", [("example1.com", 1883), ("example2.com", 1883)]],
-        ["example1.com:1234,example2.com", [("example1.com", 1234), ("example2.com", 1883)]],
-        ["example1.com:1234,example2.com:0", [("example1.com", 1234), ("example2.com", 1883)]],
+        ["example.com", [("example.com", 1883, False)]],
+        ["example.com:1234", [("example.com", 1234, False)]],
+        ["example1.com,example2.com", [("example1.com", 1883, False), ("example2.com", 1883, False)]],
+        ["example1.com, example2.com", [("example1.com", 1883, False), ("example2.com", 1883, False)]],
+        ["example1.com:1234,example2.com", [("example1.com", 1234, False), ("example2.com", 1883, False)]],
+        ["example1.com:1234,example2.com:0", [("example1.com", 1234, False), ("example2.com", 1883, False)]],
+        ["mqtt://example.com", [("example.com", 1883, False)]],
+        ["mqtts://example.com", [("example.com", 8883, True)]],
+        ["mqtts://example.com:0", [("example.com", 8883, True)]],
+        ["example1.com, MQTTS://example2.com:1234", [("example1.com", 1883, False), ("example2.com", 1234, True)]],
     ],
 )
 def test_mqtt_hostnames_pass(hosts, result):
@@ -34,6 +38,9 @@ def test_mqtt_hostnames_pass(hosts, result):
         ["example.com:123456", pytest.raises(ValidationError)],
         ["e^xample.com", pytest.raises(ValidationError)],
         ["example.com:-1", pytest.raises(ValidationError)],
+        ["https://example.com", pytest.raises(ValidationError)],
+        ["mqtts://", pytest.raises(ValidationError)],
+        ["mqtts://mqtts://example.com", pytest.raises(ValidationError)],
     ],
 )
 def test_mqtt_hostnames_fail(hosts, expectation):
@@ -64,6 +71,7 @@ def test_database_hostnames_pass(host, result):
     ["host", "expectation"],
     [
         ["example1.com,example2.com", pytest.raises(ValidationError)],
+        ["mqtts://example.com", pytest.raises(ValidationError)],
         ["example.com:123456", pytest.raises(ValidationError)],
         ["e^xample.com", pytest.raises(ValidationError)],
         ["example.com:-1", pytest.raises(ValidationError)],
