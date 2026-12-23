@@ -109,7 +109,8 @@ class MqttClient(aiomqtt.Client):
     def _mark_reason_as_seen(self) -> None:
         """
         Look at the reason of a lost connection, so that asyncio does not report it as an exception, that was never
-        retrieved. It is still raised, where the client is used.
+        retrieved. It is still raised, where the client is used. There is no reason, if waiting for the end of the
+        connection was cancelled.
         """
-        if self._disconnected.done():
+        if self._disconnected.done() and not self._disconnected.cancelled():
             self._disconnected.exception()
