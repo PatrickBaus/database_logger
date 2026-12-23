@@ -311,6 +311,23 @@ def test_producer_encrypts_the_connection(monkeypatch, caplog):
     assert get_log(caplog)[0] == (logging.INFO, "Connecting producer to MQTT broker at 'mqtts://broker:8883'.")
 
 
+def test_producer_accepts_any_certificate_if_told_to(monkeypatch):
+    """
+    Test that neither the certificate of the broker nor its hostname are checked with the switch for testing.
+    """
+    broker = FakeBroker()
+
+    run_producer(
+        monkeypatch,
+        broker,
+        MQTTParams(hosts="mqtts://broker", identifier=None, username=None, password=None, tls_insecure=True),
+    )
+
+    context = broker.clients[0].kwargs["tls_context"]
+    assert (context.verify_mode, context.check_hostname) == (ssl.CERT_NONE, False)
+    assert "tls_insecure" not in broker.clients[0].kwargs
+
+
 def test_producer_cycles_through_hosts(monkeypatch, caplog, sleep_delays):
     """
     Test that the producer tries the next broker of the cluster, if it cannot connect or the connection is lost.

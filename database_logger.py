@@ -320,8 +320,8 @@ class DatabaseLogger:
                     output_queue,
                     hostname=broker.hostname,
                     port=broker.port,
-                    tls_context=broker.tls_context(),
-                    **mqtt_config.model_dump(exclude={"hosts"}),
+                    tls_context=broker.tls_context(mqtt_config.tls_insecure),
+                    **mqtt_config.model_dump(exclude={"hosts", "tls_insecure"}),
                     clean_session=not bool(mqtt_config.identifier),
                 ) as client:
                     self.__logger.info("Successfully connected producer to MQTT broker at '%s'.", broker)
@@ -884,6 +884,12 @@ class DatabaseLogger:
             self.__logger.warning("LOG_LEVEL is neither the name of a log level nor a number. Using INFO instead.")
         mqtt_config: MQTTParams = mqtt_settings.parameters()
         database_config: DatabaseParams = database_settings.parameters()
+
+        if mqtt_config.tls_insecure and any(broker.tls for broker in mqtt_config.hosts):
+            self.__logger.warning(
+                "MQTT_TLS_INSECURE is set: the certificates of the MQTT brokers are not checked. Use it for testing"
+                " only."
+            )
 
         if mqtt_config.identifier is None:
             self.__logger.warning(
