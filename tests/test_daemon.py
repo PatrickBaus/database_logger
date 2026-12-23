@@ -428,18 +428,18 @@ def test_run_with_unreadable_secret_file(name, create_secret_file, environment, 
     ] == [
         (
             logging.WARNING,
-            f"Ignoring {name}_FILE: cannot read {secret_file} ({reason}). Using {name} instead, if set.",
+            f"Ignoring {name}_FILE: cannot read {secret_file} ({reason}). Using {name} instead.",
         )
     ]
     assert "my secret" not in caplog.text
     assert "0xff" not in caplog.text
 
 
-@pytest.mark.parametrize("name", SECRETS)
-def test_run_with_unreadable_secret_file_of_a_login(name, environment, tmp_path, caplog):
+@pytest.mark.parametrize("name", [name for name in ENVIRONMENT_VARIABLES if not name.endswith("_FILE")])
+def test_run_with_unreadable_file_of_an_unset_setting(name, environment, tmp_path, caplog):
     """
-    Test that the logger does not start, if the secrets file of a login cannot be read and the environment variable is
-    not set either.
+    Test that the logger does not start, if the file of any setting cannot be read and the environment variable is not
+    set either.
     """
     environment.setenv(f"{name}_FILE", str(tmp_path / "my_secret_file"))
     environment.delenv(name, raising=False)
@@ -452,6 +452,21 @@ def test_run_with_unreadable_secret_file_of_a_login(name, environment, tmp_path,
     ((level, message),) = get_log(caplog)[3:]
     assert level == logging.CRITICAL
     assert message.startswith(f"{CANNOT_START}\n  {name}: {name}_FILE is set, but ")
+
+
+def test_run_with_an_unknown_log_level(environment, caplog):
+    """
+    Test that the logger starts with an unknown log level, and logs a warning.
+    """
+    environment.setenv("LOG_LEVEL", "unknown")
+    workers = Workers(environment)
+
+    assert asyncio.run(main()) == 0
+
+    assert len(workers.producers) == 1
+    level, message = get_log(caplog)[3]
+    assert level == logging.WARNING
+    assert message.startswith("LOG_LEVEL ")
 
 
 @pytest.mark.parametrize("name", SECRETS)
@@ -623,16 +638,19 @@ def test_shutdown_can_be_cancelled():
         ["debug", logging.DEBUG],
         ["30", logging.WARNING],
         ["unknown", logging.INFO],
+        ["unreadable file", logging.INFO],
     ],
 )
-def test_entry_point(log_level, result, environment, caplog):
+def test_entry_point(log_level, result, environment, tmp_path, caplog):
     """
     Test running the logger as a script: It sets up the logging with the log level of the environment and runs the
-    logger until it returns, then exits with the status returned by the logger. Here, it returns immediately, because
-    the MQTT broker is not configured.
+    logger until it returns, then exits with the status returned by the logger. If the log level is unknown
+    or cannot be read, it is INFO. Here, the logger returns immediately, because the MQTT broker is not configured.
     """
     environment.delenv("MQTT_HOST")
-    if log_level is not None:
+    if log_level == "unreadable file":
+        environment.setenv("LOG_LEVEL_FILE", str(tmp_path / "missing"))
+    elif log_level is not None:
         environment.setenv("LOG_LEVEL", log_level)
     logging_config = []
     environment.setattr(logging, "basicConfig", lambda **kwargs: logging_config.append(kwargs))
@@ -651,4 +669,4 @@ def test_entry_point(log_level, result, environment, caplog):
     assert [(record.name, record.levelno) for record in caplog.records] == [("__main__", logging.WARNING)] * 3 + [
         ("__main__", logging.CRITICAL)
     ]
-    assert caplog.records[3].getMessage() == f"{CANNOT_START}\n  MQTT_HOST: not set"
+    assert caplog.records[3].getMessage().startswith(f"{CANNOT_START}\n  MQTT_HOST: not set")

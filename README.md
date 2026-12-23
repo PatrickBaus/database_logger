@@ -78,9 +78,9 @@ Every setting is read from its environment variable, or from a `.env` file in th
 not set. [`.env.example`](.env.example) lists all of them with their defaults; copy it with `cp .env.example .env` and
 uncomment what you need. `.env` is ignored by git and not copied into the Docker image. Any setting can also be read
 from a Docker secret file, whose path is given in the variable with the suffix `_FILE`, e.g.
-`DATABASE_PASSWORD_FILE=/run/secrets/database_logger_password`. The file is preferred over the variable. A file, that
-cannot be read, is ignored with a warning, and the variable without the suffix is used instead, if it is set. An empty
-value means "not set".
+`DATABASE_PASSWORD_FILE=/run/secrets/database_logger_password`. The file is preferred over the variable. If the
+file cannot be read or is empty, the variable without the suffix is used instead, with a warning. If that is not set
+either, the `Kraken logger` does not start. An empty value means "not set".
 
 The `Kraken logger` checks all settings, when it starts. If mandatory variables are missing or variables are not valid,
 it logs all of them at once, by their names and without their values, and exits with status `1`. It exits with status
