@@ -245,6 +245,7 @@ the first start, because Docker creates a missing directory as `root`:
 ```bash
 mkdir -p ./queue
 sudo chown 5555:5555 ./queue
+sudo chmod 750 ./queue
 ```
 
 If the container runs as another user (`user:` in the `docker-compose.yml` file), use the UID and GID of that user. This
