@@ -238,7 +238,18 @@ volumes:
   database_logger_queue:
 ```
 
-The directory must exist and be writable by the user of the container (UID `5555`), and each logger needs its own.
+The directory must exist and be writable by the user of the container (UID `5555`), and each logger needs its own. A new
+named volume, as shown above, is writable for this user. If a directory of the host is mounted instead, create it before
+the first start, because Docker creates a missing directory as `root`:
+
+```bash
+mkdir -p ./queue
+sudo chown 5555:5555 ./queue
+```
+
+If the container runs as another user (`user:` in the `docker-compose.yml` file), use the UID and GID of that user. This
+user cannot write to a new named volume either, so mount a directory of the host.
+
 Outside of Docker, it is not set by default, and the events are lost.
 
 ### `LOG_LEVEL`
