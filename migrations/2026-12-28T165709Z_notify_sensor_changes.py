@@ -11,8 +11,6 @@ uuid are not reported.
 # pylint: disable=invalid-name
 import asyncpg
 
-ENABLED = False
-
 
 async def forward(connection: asyncpg.Connection) -> None:
     """Create the trigger, that sends the notifications."""
